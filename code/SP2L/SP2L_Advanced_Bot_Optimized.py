@@ -3,10 +3,10 @@ __author__ = "Alireza Sadabadi"
 __copyright__ = "Copyright (c) 2026 Alireza Sadabadi. All rights reserved."
 __credits__ = ["Alireza Sadabadi"]
 __license__ = "Apache"
-__version__ = "11.0"
+__version__ = "12.0"
 __maintainer__ = "Alireza Sadabadi"
 __email__ = "alirezasadabady@gmail.com"
-__status__ = "Test - v11.0 - DynamicLOT"
+__status__ = "Test - v12.0 - SupportResistanceFilter"
 __doc__ = "you can see the tutorials in https://youtube.com/@alirezasadabadi?si=d8o7LK_Ai1Hf68is"
 
 import MetaTrader5 as mt5
@@ -179,7 +179,7 @@ NO_TRADE_END_TIME = "14:00"
 # ------------------------------------------------------------
 # True  = trading is allowed on that weekday.
 # False = no new SP2L trades are allowed on that weekday.
-USE_WEEKDAY_FILTER = True
+USE_WEEKDAY_FILTER = False
 TRADING_DAYS = {
     "Monday": True,
     "Tuesday": True,
@@ -252,7 +252,7 @@ NEWS_STATUS_FILE = str(
 # ------------------------------------------------------------
 # Enabled in LOG-ONLY mode initially: observe blocked candidates without
 # changing live execution. Set SR_FILTER_LOG_ONLY=False after validation.
-USE_SR_FILTER = False
+USE_SR_FILTER = True
 SR_FILTER_LOG_ONLY = True
 SR_STATUS_FILE = str(Path(__file__).with_name("sr_levels.json"))
 SR_FILTER_MODE = "DIRECTIONAL"  # DIRECTIONAL or BOTH_SIDES
@@ -357,7 +357,7 @@ if DURATION_STAGE2_TP_REMAINING_PCT > DURATION_STAGE1_TP_REMAINING_PCT:
 # ============================================================
 
 print("-" * 75)
-print("OPTIMIZED SP2L TRADER VER11.0-DYNAMIC-RISK-LOT-TP-STREAK")
+print("OPTIMIZED SP2L TRADER VER12.0-SR-LEVEL-Detection")
 print("-" * 75)
 print("Symbol              :", SYMBOL)
 print("Point               :", BROKER_POINT)
@@ -3900,7 +3900,7 @@ while True:
                     print(
                         "Abnormally position: "
                         "you have an open position "
-                        "with OPTIMIZED SP2L TRADER VER11.0 "
+                        "with OPTIMIZED SP2L TRADER VER12.0 "
                         "but the status key is False!!"
                     )
 
