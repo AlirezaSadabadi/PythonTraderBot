@@ -179,7 +179,7 @@ NO_TRADE_END_TIME = "14:00"
 # ------------------------------------------------------------
 # True  = trading is allowed on that weekday.
 # False = no new SP2L trades are allowed on that weekday.
-USE_WEEKDAY_FILTER = False
+USE_WEEKDAY_FILTER = True
 TRADING_DAYS = {
     "Monday": True,
     "Tuesday": True,
