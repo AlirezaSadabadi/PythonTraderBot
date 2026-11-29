@@ -505,14 +505,15 @@ class Meta:
                 "price": askPrice,
                 "deviation": 10,               
                 "sl": sl, 
+                "tp": tp,
                 "magic": magic,
                 "comment": comment,
                 "type_filling": filling_type,
                 "type_time": mt5.ORDER_TIME_GTC}
 
                 #برای بعضی از استراتژی ها تیک پروفیت می گذارم
-                if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
-                    request['tp']=tp
+                # if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
+                #     request['tp']=tp
 
                 # It's for second entry that must exactly as same as firt entry tp
                 if magic == 9 and Meta.newTpCache != 0:
@@ -595,13 +596,14 @@ class Meta:
                 "price": bidPrice,
                 "deviation": 10,                
                 "sl": sl, 
+                "tp": tp,
                 "magic": magic,
                 "comment": comment,
                 "type_filling": filling_type,
                 "type_time": mt5.ORDER_TIME_GTC}
 
-                if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
-                    request['tp']=tp
+                # if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
+                #     request['tp']=tp
 
                 # It's for second entry that must exactly as same as firt entry tp
                 if magic == 9 and Meta.newTpCache != 0:

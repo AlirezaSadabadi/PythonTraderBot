@@ -3,14 +3,14 @@ __author__ = "Alireza Sadabadi"
 __copyright__ = "Copyright (c) 2026 Alireza Sadabadi. All rights reserved."
 __credits__ = ["Alireza Sadabadi"]
 __license__ = "Apache"
-__version__ = "12.0"
+__version__ = "13.0"
 __maintainer__ = "Alireza Sadabadi"
 __email__ = "alirezasadabady@gmail.com"
-__status__ = "Test - v12.0 - SupportResistanceFilter"
+__status__ = "Test - v13.0 Khakestar-SL-SesiionAsia"
 __doc__ = "you can see the tutorials in https://youtube.com/@alirezasadabadi?si=d8o7LK_Ai1Hf68is"
 
 import MetaTrader5 as mt5
-from datetime import datetime, timezone, time, timedelta
+from datetime import datetime, timezone, time as datetime_time, timedelta
 import time as time_module
 from zoneinfo import ZoneInfo
 from Meta import *
@@ -39,21 +39,51 @@ if not mt5.initialize():
 
 
 # ============================================================
+# EVENT LOG DEDUPLICATION
+# ============================================================
+# Polling-loop conditions are logged once until they clear or change.
+_logged_state_messages = set()
+_LOGGED_STATE_MESSAGES_MAX = 5000
+
+
+def _log_state_once(key, message):
+    """Print a repeated polling-state message only once per unchanged state."""
+    if key in _logged_state_messages:
+        return False
+    if len(_logged_state_messages) >= _LOGGED_STATE_MESSAGES_MAX:
+        _logged_state_messages.clear()
+    print(message)
+    _logged_state_messages.add(key)
+    return True
+
+
+def _clear_state_log(key):
+    _logged_state_messages.discard(key)
+
+
+# ============================================================
 # INTERNET CHECK
 # ============================================================
 
-def internet(host="8.8.8.8", port=53, timeout=3):
-    try:
-        socket.setdefaulttimeout(timeout)
-        socket.socket(
-            socket.AF_INET,
-            socket.SOCK_STREAM
-        ).connect((host, port))
-        return True
+_internet_was_unavailable = False
 
+
+def internet(host="8.8.8.8", port=53, timeout=3):
+    """Connectivity probe with a compact, transition-only console indicator."""
+    global _internet_was_unavailable
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect((host, port))
+        if _internet_was_unavailable:
+            # Close the indicator line without adding another status message.
+            print()
+            _internet_was_unavailable = False
+        return True
     except socket.error:
-        print("@", end="")
-        sys.stdout.flush()
+        if not _internet_was_unavailable:
+            print("@", end="", flush=True)
+            _internet_was_unavailable = True
         return False
 
 
@@ -63,7 +93,7 @@ def internet(host="8.8.8.8", port=53, timeout=3):
 
 SYMBOL = "XAUUSD"
 TIMEFRAME = mt5.TIMEFRAME_M1
-NUMBER_OF_DATA = 500
+NUMBER_OF_DATA = 2000
 
 SPIKE_CANDLE_SIZE = 1.5
 
@@ -89,13 +119,17 @@ LIMIT_ORDER_PRICE_SOURCE = "PULLBACK_LOW"
 USE_CANDLE_COLOR_FILTER = True
 
 PGAP_POINTS = 100
-MAX_SL_DISTANCE_POINTS = 1000
+MAX_SL_DISTANCE_POINTS = 2000
 
 # Use market-structure pivots for Stop Loss:
 # BUY -> search backward for the first LowerLow before the spike.
 # SELL -> search backward for the first HigherHigh before the spike.
 # If False, use the original candle immediately before the spike.
 USE_LOWERLOW_HIGHERHIGH_SL = False
+
+# Alternative Khakestar stop-loss method. False preserves the existing SL logic.
+# Based on Sami_Talebi idea
+khakestar_sl = True
 
 TP_R = 1.0
 
@@ -154,38 +188,62 @@ MIN_ADX = 20.0
 USE_ADX_RISING_FILTER = False
 
 # ------------------------------------------------------------
-# New York session filter
+# UTC session filter
 # ------------------------------------------------------------
 
-USE_SESSION_FILTER = False
+USE_SESSION_FILTER = True
 
-SESSION_START_HOUR = 1
-SESSION_END_HOUR = 5
-
-SESSION_TIMEZONE = "America/New_York"
+# Session hours are interpreted directly in UTC.
+# Default below preserves the New York 01:00-05:00 summer session (EDT):
+#     New York 01:00-05:00 EDT = 05:00-09:00 UTC.
+# Alternative summer session:
+#     New York 07:00-12:00 EDT = 11:00-16:00 UTC.
+# In New York winter time (EST, UTC-5), add one hour to these UTC ranges:
+#     01:00-05:00 EST = 06:00-10:00 UTC.
+#     07:00-12:00 EST = 12:00-17:00 UTC.
+# The session filter itself always uses UTC and does not change with DST.
+# Asia session (0:00-06:00) based on Parham(Germany) idea, by Monte Carlo analysis.
+SESSION_START_HOUR = 0
+SESSION_END_HOUR = 6
+SESSION_TIMEZONE = "UTC"
 
 # ------------------------------------------------------------
-# DAILY NO-TRADE TIME FILTER (BROKER/CHART TIME)
+# WEEKDAY-SPECIFIC NO-TRADE TIME FILTER (UTC REFERENCE)
 # ------------------------------------------------------------
-# These times are interpreted directly from the MT5 chart timestamps
-# (broker/server/chart time). No timezone conversion is performed.
-# Default: block new entries every day from 11:00 through 13:59.
-USE_NO_TRADE_TIME_FILTER = True
-NO_TRADE_START_TIME = "11:00"
-NO_TRADE_END_TIME = "14:00"
+# Each weekday has its own (start, end) block in NO_TRADE_TIMEZONE.
+# Windows selected from the 2026-08-26 .. 2026-10-26 trade report.
+# Report timestamps were treated as Alpari server time (Europe/Helsinki),
+# converted to UTC with DST, then grouped by UTC weekday and entry hour.
+# Monday-Thursday: block 09:00-12:00 UTC (19 trades, net -31.22).
+# Friday: block 12:00-21:00 UTC (23 trades, net -25.45).
+# Saturday/Sunday: no window configured; no reliable sample supported a block.
+# Use None for a weekday with no blocked window. Overnight windows are also
+# supported, e.g. ("22:00", "02:00"). Equal start/end means full-day block.
+USE_NO_TRADE_TIME_FILTER = False
+WEEKDAY_NO_TRADE_TIME = {
+    "Monday":    ("09:00", "12:00"),
+    "Tuesday":   ("09:00", "12:00"),
+    "Wednesday": ("09:00", "12:00"),
+    "Thursday":  ("09:00", "12:00"),
+    "Friday":    ("12:00", "21:00"),
+    "Saturday":  None,
+    "Sunday":    None,
+}
+NO_TRADE_TIMEZONE = "UTC"
+ALPARI_SERVER_TIMEZONE = "Europe/Helsinki"
 
 # ------------------------------------------------------------
 # WEEKDAY FILTER
 # ------------------------------------------------------------
 # True  = trading is allowed on that weekday.
 # False = no new SP2L trades are allowed on that weekday.
-USE_WEEKDAY_FILTER = True
+USE_WEEKDAY_FILTER = False
 TRADING_DAYS = {
     "Monday": True,
     "Tuesday": True,
     "Wednesday": True,
     "Thursday": True,
-    "Friday": False,
+    "Friday": True,
     "Saturday": True,
     "Sunday": True,
 }
@@ -214,13 +272,13 @@ TRADE_DIRECTION = "BOTH"
 # active-position observation. The feature is disabled by default.
 # Based on Aref Sayadi Idea
 USE_TRADE_DURATION_MANAGEMENT = True
-DURATION_STAGE1_CANDLES = 5
-DURATION_STAGE1_TP_REMAINING_PCT = 40.0
-DURATION_STAGE1_SL_TO_ENTRY_PCT = 50.0
-DURATION_STAGE2_CANDLES = 7
-DURATION_STAGE2_TP_REMAINING_PCT = 25.0
-DURATION_STAGE2_SL_TO_ENTRY_PCT = 100.0
-DURATION_STAGE3_CANDLES = 11
+DURATION_STAGE1_CANDLES = 10
+DURATION_STAGE1_TP_REMAINING_PCT = 50.0
+DURATION_STAGE1_SL_TO_ENTRY_PCT = 0.0
+DURATION_STAGE2_CANDLES = 20
+DURATION_STAGE2_TP_REMAINING_PCT = 20.0
+DURATION_STAGE2_SL_TO_ENTRY_PCT = 0.0
+DURATION_STAGE3_CANDLES = 30
 
 # ------------------------------------------------------------
 # Trading
@@ -252,7 +310,7 @@ NEWS_STATUS_FILE = str(
 # ------------------------------------------------------------
 # Enabled in LOG-ONLY mode initially: observe blocked candidates without
 # changing live execution. Set SR_FILTER_LOG_ONLY=False after validation.
-USE_SR_FILTER = True
+USE_SR_FILTER = False
 SR_FILTER_LOG_ONLY = True
 SR_STATUS_FILE = str(Path(__file__).with_name("sr_levels.json"))
 SR_FILTER_MODE = "DIRECTIONAL"  # DIRECTIONAL or BOTH_SIDES
@@ -267,6 +325,19 @@ SR_BLOCK_MARKET_ORDERS = True
 SR_UNAVAILABLE_LOG_INTERVAL_SECONDS = 1800
 # Check and report SR feed health independently of trade-signal generation.
 SR_STATUS_LOG_INTERVAL_SECONDS = 60
+
+# ------------------------------------------------------------
+# MARKET STATUS FILTER (market_status.py -> market_status.json)
+# ------------------------------------------------------------
+# Reads the permission decision produced by Market Status v1.6.
+# LOG-ONLY is the safe initial mode: report BUY/SELL permissions but do not
+# change SP2L execution. Set MARKET_STATUS_FILTER_LOG_ONLY=False to block
+# entries whose direction is not allowed by market_status.json.
+USE_MARKET_STATUS_FILTER = False
+MARKET_STATUS_FILTER_LOG_ONLY = True
+MARKET_STATUS_FILE = str(Path(__file__).with_name("market_status.json"))
+MARKET_STATUS_MAX_AGE_SECONDS = 120
+MARKET_STATUS_STATUS_LOG_INTERVAL_SECONDS = 15
 
 # If True, close positions belonging to both SP2L magics (MAGIC and
 # SECOND_ENTRY_MAGIC) when a high-impact news block becomes active.
@@ -340,8 +411,30 @@ def _parse_hhmm(value):
 
 # Fail early on invalid user settings instead of silently changing the
 # strategy behavior.
-_parse_hhmm(NO_TRADE_START_TIME)
-_parse_hhmm(NO_TRADE_END_TIME)
+_WEEKDAY_NAMES = (
+    "Monday", "Tuesday", "Wednesday", "Thursday",
+    "Friday", "Saturday", "Sunday",
+)
+if not isinstance(WEEKDAY_NO_TRADE_TIME, dict):
+    raise ValueError("WEEKDAY_NO_TRADE_TIME must be a dictionary.")
+_unknown_no_trade_days = set(WEEKDAY_NO_TRADE_TIME) - set(_WEEKDAY_NAMES)
+if _unknown_no_trade_days:
+    raise ValueError(
+        "Invalid weekday key(s) in WEEKDAY_NO_TRADE_TIME: "
+        + ", ".join(sorted(_unknown_no_trade_days))
+    )
+for _day, _window in WEEKDAY_NO_TRADE_TIME.items():
+    if _window is None:
+        continue
+    if not isinstance(_window, (tuple, list)) or len(_window) != 2:
+        raise ValueError(
+            f"WEEKDAY_NO_TRADE_TIME[{_day!r}] must be None or a (start, end) pair."
+        )
+    _parse_hhmm(_window[0])
+    _parse_hhmm(_window[1])
+# Validate timezone names at startup so a typo cannot silently disable filtering.
+ZoneInfo(NO_TRADE_TIMEZONE)
+ZoneInfo(ALPARI_SERVER_TIMEZONE)
 if str(TRADE_DIRECTION).upper().strip() not in ("BOTH", "BUY", "SELL"):
     raise ValueError("TRADE_DIRECTION must be 'BOTH', 'BUY', or 'SELL'.")
 if DURATION_STAGE1_CANDLES <= 0 or DURATION_STAGE2_CANDLES <= DURATION_STAGE1_CANDLES or DURATION_STAGE3_CANDLES <= DURATION_STAGE2_CANDLES:
@@ -357,7 +450,7 @@ if DURATION_STAGE2_TP_REMAINING_PCT > DURATION_STAGE1_TP_REMAINING_PCT:
 # ============================================================
 
 print("-" * 75)
-print("OPTIMIZED SP2L TRADER VER12.0-SR-LEVEL-Detection")
+print("OPTIMIZED SP2L TRADER VER13.0-Khakestar-SL-SessionAsia")
 print("-" * 75)
 print("Symbol              :", SYMBOL)
 print("Point               :", BROKER_POINT)
@@ -370,6 +463,7 @@ print("Candle color filter :", USE_CANDLE_COLOR_FILTER)
 print("Gap points          :", PGAP_POINTS)
 print("Max SL points       :", MAX_SL_DISTANCE_POINTS)
 print("LowerLow/HH SL      :", USE_LOWERLOW_HIGHERHIGH_SL)
+print("Khakestar SL        :", khakestar_sl)
 print("TP                  :", f"{TP_R}R")
 print("Fixed lot mode      :", USE_FIXED_LOT)
 print("Base risk percent   :", f"{RISK_PERCENT_PER_TRADE}% of equity at initial SL")
@@ -388,16 +482,15 @@ print("ADX period          :", ADX_PERIOD)
 print("Minimum ADX         :", MIN_ADX)
 print("ADX rising filter   :", USE_ADX_RISING_FILTER)
 print("Session filter      :", USE_SESSION_FILTER)
-print("Session timezone    :", SESSION_TIMEZONE)
+print("Session timezone    : UTC")
 print(
     "Session             :",
     f"{SESSION_START_HOUR:02d}:00 - {SESSION_END_HOUR:02d}:00"
 )
 print("No-trade time filter:", USE_NO_TRADE_TIME_FILTER)
-print(
-    "No-trade time       :",
-    f"{NO_TRADE_START_TIME} - {NO_TRADE_END_TIME} (chart/server time)"
-)
+print("No-trade weekday map:", WEEKDAY_NO_TRADE_TIME)
+print("No-trade timezone   :", NO_TRADE_TIMEZONE)
+print("Broker server TZ    :", ALPARI_SERVER_TIMEZONE)
 print("Weekday filter      :", USE_WEEKDAY_FILTER)
 print("Trading days        :", TRADING_DAYS)
 print("Trade direction     :", TRADE_DIRECTION)
@@ -413,6 +506,10 @@ print("News status file    :", NEWS_STATUS_FILE)
 print("Close on news       :", CLOSE_ON_HIGH_IMPACT_NEWS)
 print("Close all on news   :", CLOSE_ALL_POSITIONS_ON_NEWS)
 print("Block new entries   :", BLOCK_NEW_ENTRIES_ON_NEWS)
+print("Market Status filter:", USE_MARKET_STATUS_FILTER)
+print("Market Status mode  :", "LOG ONLY" if MARKET_STATUS_FILTER_LOG_ONLY else "BLOCKING")
+print("Market Status file  :", MARKET_STATUS_FILE)
+print("Market Status max age:", MARKET_STATUS_MAX_AGE_SECONDS, "seconds")
 print("-" * 75)
 
 
@@ -519,34 +616,31 @@ def calculate_adx(data, period):
 
 
 # ============================================================
-# NEW YORK SESSION
+# UTC SESSION
 # ============================================================
 
-NEW_YORK_TZ = ZoneInfo(SESSION_TIMEZONE)
-
-
-def is_in_new_york_session(timestamp):
+def is_in_utc_session(timestamp):
 
     if pd.isna(timestamp):
         return False
 
     ts = pd.Timestamp(timestamp)
 
+    # MT5 candle timestamps are naive chart/server time (UTC+3).
+    # Convert them to UTC before applying the UTC session window.
     if ts.tzinfo is None:
         ts = ts.tz_localize("Etc/GMT-3")
     else:
         ts = ts.tz_convert("UTC")
 
-    ny_time = ts.tz_convert(
-        NEW_YORK_TZ
-    ).time()
+    utc_time = ts.tz_convert("UTC").time()
 
-    start_time = time(
+    start_time = datetime_time(
         SESSION_START_HOUR,
         0
     )
 
-    end_time = time(
+    end_time = datetime_time(
         SESSION_END_HOUR,
         0
     )
@@ -554,7 +648,7 @@ def is_in_new_york_session(timestamp):
     return (
         start_time
         <=
-        ny_time
+        utc_time
         <
         end_time
     )
@@ -575,8 +669,9 @@ def get_data(symbol):
         ).copy()
 
         if data.empty:
-            print("No data received")
+            _log_state_once(("market_data_error", symbol), "No data received")
             return None
+        _clear_state_log(("market_data_error", symbol))
 
         data.columns = [
             str(c).lower()
@@ -594,10 +689,10 @@ def get_data(symbol):
 
             if col not in data.columns:
 
-                print(
+                _log_state_once(
+                    ("market_data_error", symbol),
                     f"Missing required column: {col}"
                 )
-
                 return None
 
         for col in required:
@@ -664,11 +759,11 @@ def get_data(symbol):
 
     except BaseException as e:
 
-        print(
+        _log_state_once(
+            ("market_data_error", symbol),
             "An exception has occurred in "
             f"OptimizedSP2LTrader.GetRates: {str(e)}"
         )
-
         return None
 
 
@@ -812,15 +907,15 @@ def update_lightweight_data(symbol, data):
         # poll because the ADX Rising filter uses closed candles,
         # whose ADX values do not change while the current candle forms.
 
+        _clear_state_log(("lightweight_data_error", symbol))
         return data, current_candle_time
 
     except BaseException as e:
-
-        print(
+        _log_state_once(
+            ("lightweight_data_error", symbol),
             "An exception has occurred in "
             f"OptimizedSP2LTrader.lightweight_update: {str(e)}"
         )
-
         return data, None
 
 
@@ -832,45 +927,136 @@ def _minutes_of_day(timestamp):
     return int(timestamp.hour) * 60 + int(timestamp.minute)
 
 
-def is_no_trade_time(timestamp):
-    """Check the daily no-trade window using raw MT5 chart/server time."""
+def _no_trade_reference_timestamp(timestamp):
+    """Convert an MT5 broker-server timestamp to the configured reference TZ."""
+    ts = pd.Timestamp(timestamp)
+    if pd.isna(ts):
+        return None
+
+    # MT5 rate timestamps are normally naive and represent Alpari server time.
+    if ts.tzinfo is None:
+        ts = ts.tz_localize(ZoneInfo(ALPARI_SERVER_TIMEZONE))
+    return ts.tz_convert(ZoneInfo(NO_TRADE_TIMEZONE))
+
+
+def _window_contains_minute(now_minute, start_minute, end_minute):
+    """Check a same-day or overnight half-open time interval."""
+    if start_minute == end_minute:
+        return True
+    if start_minute < end_minute:
+        return start_minute <= now_minute < end_minute
+    return now_minute >= start_minute or now_minute < end_minute
+
+
+def _get_no_trade_window_match(timestamp):
+    """Return (weekday, window) for the matching blocked interval, else None."""
     if not USE_NO_TRADE_TIME_FILTER or timestamp is None:
+        return None
+
+    reference_ts = _no_trade_reference_timestamp(timestamp)
+    if reference_ts is None:
+        return None
+
+    day_name = reference_ts.day_name()
+    now_minute = int(reference_ts.hour) * 60 + int(reference_ts.minute)
+
+    current_window = WEEKDAY_NO_TRADE_TIME.get(day_name)
+    if current_window is not None:
+        start_h, start_m = _parse_hhmm(current_window[0])
+        end_h, end_m = _parse_hhmm(current_window[1])
+        start_minute = start_h * 60 + start_m
+        end_minute = end_h * 60 + end_m
+        if _window_contains_minute(now_minute, start_minute, end_minute):
+            return day_name, current_window
+
+    # Carry an overnight window into the following weekday after midnight.
+    previous_day = (reference_ts - pd.Timedelta(days=1)).day_name()
+    previous_window = WEEKDAY_NO_TRADE_TIME.get(previous_day)
+    if previous_window is not None:
+        prev_start_h, prev_start_m = _parse_hhmm(previous_window[0])
+        prev_end_h, prev_end_m = _parse_hhmm(previous_window[1])
+        prev_start = prev_start_h * 60 + prev_start_m
+        prev_end = prev_end_h * 60 + prev_end_m
+        if prev_start > prev_end and now_minute < prev_end:
+            return previous_day, previous_window
+
+    return None
+
+
+def is_no_trade_time(timestamp):
+    """Check the weekday-specific no-trade window in NO_TRADE_TIMEZONE."""
+    try:
+        return _get_no_trade_window_match(timestamp) is not None
+    except Exception as exc:
+        # Never silently interpret a broker timestamp in the wrong timezone.
+        _log_state_once(
+            ("no_trade_time_conversion_error", str(exc)),
+            "NO-TRADE TIME CONVERSION ERROR | "
+            f"timestamp={timestamp} | "
+            f"broker_tz={ALPARI_SERVER_TIMEZONE} | "
+            f"reference_tz={NO_TRADE_TIMEZONE} | {exc}"
+        )
         return False
 
-    start_h, start_m = _parse_hhmm(NO_TRADE_START_TIME)
-    end_h, end_m = _parse_hhmm(NO_TRADE_END_TIME)
-    start = start_h * 60 + start_m
-    end = end_h * 60 + end_m
-    now = _minutes_of_day(timestamp)
 
-    if start == end:
-        # Explicitly treat equal endpoints as a full-day block. This avoids
-        # accidentally disabling the filter when a user enters 00:00/00:00.
-        return True
+def _weekday_reference_time(timestamp):
+    """
+    Use the latest MT5 candle timestamp while the feed is current.
 
-    if start < end:
-        return start <= now < end
+    When the market is closed, MT5 can keep returning the last candle from
+    Friday throughout the weekend. In that case, use the computer's current
+    calendar date for weekday testing so Sunday is not misidentified as Friday.
+    """
+    if timestamp is None:
+        return None
 
-    # Overnight window, e.g. 22:00 -> 02:00.
-    return now >= start or now < end
+    try:
+        candle_time = timestamp.to_pydatetime() if hasattr(timestamp, "to_pydatetime") else timestamp
+        now = datetime.now(candle_time.tzinfo) if getattr(candle_time, "tzinfo", None) else datetime.now()
+        age_seconds = (now - candle_time).total_seconds()
+
+        # A candle older than 24 hours is stale for weekday identification.
+        if age_seconds > 24 * 60 * 60:
+            return now
+
+        return candle_time
+    except Exception:
+        # Preserve safe behavior if an unexpected timestamp type is supplied.
+        return timestamp
 
 
 def is_weekday_blocked(timestamp):
-    """Check the weekday allow-list using raw MT5 chart/server time."""
+    """Check the weekday allow-list using current chart time, or system date if MT5 data is stale."""
     if not USE_WEEKDAY_FILTER or timestamp is None:
         return False
 
-    day_name = timestamp.strftime("%A")
+    weekday_time = _weekday_reference_time(timestamp)
+    day_name = weekday_time.strftime("%A")
     return not bool(TRADING_DAYS.get(day_name, True))
 
 
 def get_entry_block_reason(timestamp):
     """Return a short reason when new entries are blocked, otherwise None."""
-    if is_no_trade_time(timestamp):
-        return f"NO-TRADE TIME {NO_TRADE_START_TIME}-{NO_TRADE_END_TIME}"
+    try:
+        matched_window = _get_no_trade_window_match(timestamp)
+        if matched_window is not None:
+            day_name, window = matched_window
+            return (
+                f"NO-TRADE TIME {day_name} {window[0]}-"
+                f"{window[1]} {NO_TRADE_TIMEZONE}"
+            )
+    except Exception as exc:
+        _log_state_once(
+            ("no_trade_time_conversion_error", str(exc)),
+            "NO-TRADE TIME CONVERSION ERROR | "
+            f"timestamp={timestamp} | "
+            f"broker_tz={ALPARI_SERVER_TIMEZONE} | "
+            f"reference_tz={NO_TRADE_TIMEZONE} | {exc}"
+        )
 
     if is_weekday_blocked(timestamp):
-        return f"WEEKDAY BLOCKED ({timestamp.strftime('%A')})"
+        weekday_time = _weekday_reference_time(timestamp)
+        return f"WEEKDAY BLOCKED ({weekday_time.strftime('%A')})"
 
     return None
 
@@ -973,12 +1159,12 @@ def entry_filters_are_valid(
             return False
 
     # --------------------------------------------------------
-    # NEW YORK SESSION FILTER
+    # UTC SESSION FILTER
     # --------------------------------------------------------
 
     if USE_SESSION_FILTER:
 
-        if not is_in_new_york_session(
+        if not is_in_utc_session(
             entry_idx
         ):
             return False
@@ -1341,16 +1527,98 @@ def find_sell_sl_higher_high(data):
     return None
 
 
+def find_buy_khakestar_sl(data):
+    """Use the nearest older candle BODY intersecting the LowerLow level."""
+    pivot_pos = None
+    for pos in range(len(data) - 4, 0, -1):
+        pivot_low = float(data["low"].iloc[pos])
+        if (
+            pivot_low < float(data["low"].iloc[pos - 1])
+            and pivot_low < float(data["low"].iloc[pos + 1])
+        ):
+            pivot_pos = pos
+            break
+
+    if pivot_pos is None:
+        return None
+
+    level = float(data["low"].iloc[pivot_pos])
+    # Search from the LowerLow candle backward; ignore wicks/shadows.
+    for pos in range(pivot_pos - 1, -1, -1):
+        body_low = min(float(data["open"].iloc[pos]), float(data["close"].iloc[pos]))
+        body_high = max(float(data["open"].iloc[pos]), float(data["close"].iloc[pos]))
+        if body_low <= level <= body_high:
+            return float(data["low"].iloc[pos])
+
+    return None
+
+
+def find_sell_khakestar_sl(data):
+    """Use the nearest older candle BODY intersecting the HigherHigh level."""
+    pivot_pos = None
+    for pos in range(len(data) - 4, 0, -1):
+        pivot_high = float(data["high"].iloc[pos])
+        if (
+            pivot_high > float(data["high"].iloc[pos - 1])
+            and pivot_high > float(data["high"].iloc[pos + 1])
+        ):
+            pivot_pos = pos
+            break
+
+    if pivot_pos is None:
+        return None
+
+    level = float(data["high"].iloc[pivot_pos])
+    # Search from the HigherHigh candle backward; ignore wicks/shadows.
+    for pos in range(pivot_pos - 1, -1, -1):
+        body_low = min(float(data["open"].iloc[pos]), float(data["close"].iloc[pos]))
+        body_high = max(float(data["open"].iloc[pos]), float(data["close"].iloc[pos]))
+        if body_low <= level <= body_high:
+            return float(data["high"].iloc[pos])
+
+    return None
+
+
+# Suppress repeated Khakestar SL skip messages for the same setup candle.
+# A new candle/setup is still logged normally.
+_last_khakestar_skip_log = {
+    "BUY": None,
+    "SELL": None,
+}
+
+
+def _log_khakestar_skip_once(direction, setup_time, message):
+    key = str(setup_time)
+    if _last_khakestar_skip_log.get(direction) == key:
+        return
+
+    print(message)
+    _last_khakestar_skip_log[direction] = key
+
+
 def create_pending_buy(data):
 
     # The live setup corresponds to the backtest setup row.
     setup_time = data.index[-1]
 
-    if USE_LOWERLOW_HIGHERHIGH_SL:
+    if khakestar_sl:
+        sl = find_buy_khakestar_sl(data)
+        if sl is None:
+            _log_khakestar_skip_once(
+                "BUY",
+                setup_time,
+                "BUY setup skipped: khakestar_sl=True but no older candle "
+                "body intersects the LowerLow level."
+            )
+            return None
+    elif USE_LOWERLOW_HIGHERHIGH_SL:
         sl = find_buy_sl_lower_low(data)
 
         if sl is None:
-            print("BUY setup skipped: no LowerLow found before the spike.")
+            _log_state_once(
+                ("setup_skipped_lowerlow", "BUY", str(setup_time)),
+                "BUY setup skipped: no LowerLow found before the spike."
+            )
             return None
     else:
         # Original behavior: low of the candle immediately before the spike.
@@ -1379,11 +1647,24 @@ def create_pending_sell(data):
 
     setup_time = data.index[-1]
 
-    if USE_LOWERLOW_HIGHERHIGH_SL:
+    if khakestar_sl:
+        sl = find_sell_khakestar_sl(data)
+        if sl is None:
+            _log_khakestar_skip_once(
+                "SELL",
+                setup_time,
+                "SELL setup skipped: khakestar_sl=True but no older candle "
+                "body intersects the HigherHigh level."
+            )
+            return None
+    elif USE_LOWERLOW_HIGHERHIGH_SL:
         sl = find_sell_sl_higher_high(data)
 
         if sl is None:
-            print("SELL setup skipped: no HigherHigh found before the spike.")
+            _log_state_once(
+                ("setup_skipped_higherhigh", "SELL", str(setup_time)),
+                "SELL setup skipped: no HigherHigh found before the spike."
+            )
             return None
     else:
         # Original behavior: high of the candle immediately before the spike.
@@ -1413,7 +1694,7 @@ def create_pending_sell(data):
 # ============================================================
 
 def _limit_price_for_buy(data):
-    
+   
     if LIMIT_ORDER_PRICE_SOURCE == "PULLBACK_LOW":
         return float(data["low"].iloc[-2])
     raise ValueError(
@@ -1462,7 +1743,7 @@ def _price_is_on_correct_ema_side(price, ema, direction):
 
 def _limit_reference_ema(data):
     """Use the EMA from the same completed candle that supplies the limit price."""
-   
+    
     if LIMIT_ORDER_PRICE_SOURCE == "PULLBACK_LOW":
         return _ema_value_at(data, -2)
     return None
@@ -1582,15 +1863,12 @@ def check_pending_buy(
         # A quote-side mismatch is temporary, not a strategy invalidation.
         # Keep the setup alive and retry on the next poll while it is eligible.
         if not pending.get("limit_order_placed", False) and not _limit_order_price_is_valid(symbol, "BUY", entry):
-            if not pending.get("limit_price_wait_logged", False):
-                print(
-                    f"{Fore.YELLOW}LIMIT ORDER WAITING | BUY | price:{round(entry, DIGITS)} "
-                    f"is temporarily on the wrong side of market; setup retained for retry."
-                    f"{Style.RESET_ALL}"
-                )
-                pending["limit_price_wait_logged"] = True
+            _log_state_once(
+                ("limit_price_wait", str(pending.get("setup_time")), "BUY"),
+                f"{Fore.YELLOW}LIMIT ORDER WAITING | BUY | price:{round(entry, DIGITS)} "
+                f"is temporarily on the wrong side of market; setup retained for retry.{Style.RESET_ALL}"
+            )
             return None
-        pending["limit_price_wait_logged"] = False
 
         result["limit_order"] = True
         result["limit_price"] = entry
@@ -1724,15 +2002,12 @@ def check_pending_sell(
         # A quote-side mismatch is temporary, not a strategy invalidation.
         # Keep the setup alive and retry on the next poll while it is eligible.
         if not pending.get("limit_order_placed", False) and not _limit_order_price_is_valid(symbol, "SELL", entry):
-            if not pending.get("limit_price_wait_logged", False):
-                print(
-                    f"{Fore.YELLOW}LIMIT ORDER WAITING | SELL | price:{round(entry, DIGITS)} "
-                    f"is temporarily on the wrong side of market; setup retained for retry."
-                    f"{Style.RESET_ALL}"
-                )
-                pending["limit_price_wait_logged"] = True
+            _log_state_once(
+                ("limit_price_wait", str(pending.get("setup_time")), "SELL"),
+                f"{Fore.YELLOW}LIMIT ORDER WAITING | SELL | price:{round(entry, DIGITS)} "
+                f"is temporarily on the wrong side of market; setup retained for retry.{Style.RESET_ALL}"
+            )
             return None
-        pending["limit_price_wait_logged"] = False
 
         result["limit_order"] = True
         result["limit_price"] = entry
@@ -1835,19 +2110,22 @@ def get_trade_state(symbol, magic=MAGIC):
     try:
         positions = mt5.positions_get(symbol=symbol)
     except BaseException as exc:
-        print(
+        _log_state_once(
+            ("trade_state_error", symbol),
             f"{Fore.YELLOW}TRADE STATE | positions_get exception for {symbol}: "
             f"{exc} -> cycle skipped{Style.RESET_ALL}"
         )
         return None, None
 
     if positions is None:
-        print(
+        _log_state_once(
+            ("trade_state_error", symbol),
             f"{Fore.YELLOW}TRADE STATE | positions_get failed for {symbol}: "
             f"{mt5.last_error()} -> cycle skipped{Style.RESET_ALL}"
         )
         return None, None
 
+    _clear_state_log(("trade_state_error", symbol))
     matching = [
         pos for pos in positions
         if int(getattr(pos, "magic", -1)) == int(magic)
@@ -1916,7 +2194,7 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
     opened_epoch = int(row.get("time_open", 0) or 0)
 
     if opened_epoch <= 0:
-        print(f"{Fore.YELLOW}DURATION MANAGEMENT | ticket {ticket}: open time unavailable; skipping cycle.{Style.RESET_ALL}")
+        _log_state_once(("duration_open_time_missing", ticket), f"{Fore.YELLOW}DURATION MANAGEMENT | ticket {ticket}: open time unavailable; skipping cycle.{Style.RESET_ALL}")
         return None
 
     _timeframe_seconds = {
@@ -1930,7 +2208,7 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
     }
     timeframe_seconds = _timeframe_seconds.get(TIMEFRAME)
     if timeframe_seconds is None:
-        print(f"{Fore.YELLOW}DURATION MANAGEMENT | unsupported TIMEFRAME {TIMEFRAME}; skipping cycle.{Style.RESET_ALL}")
+        _log_state_once(("duration_timeframe_unsupported", ticket), f"{Fore.YELLOW}DURATION MANAGEMENT | unsupported TIMEFRAME {TIMEFRAME}; skipping cycle.{Style.RESET_ALL}")
         return None
 
     # IMPORTANT: count chart candles from the first candle observed while this
@@ -1942,7 +2220,8 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
     # Convert them consistently to Unix epoch; do not fall back to wall-clock
     # elapsed time when the candle timestamp is unavailable.
     if current_candle_time is None:
-        print(
+        _log_state_once(
+            ("duration_candle_time_missing", ticket),
             f"{Fore.YELLOW}DURATION MANAGEMENT | ticket {ticket}: current candle time unavailable; "
             f"skipping safely.{Style.RESET_ALL}"
         )
@@ -1956,7 +2235,8 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
             candle_ts = candle_ts.tz_convert("UTC")
         current_candle_epoch = float(candle_ts.timestamp())
     except (TypeError, ValueError, OverflowError) as exc:
-        print(
+        _log_state_once(
+            ("duration_candle_time_invalid", ticket),
             f"{Fore.YELLOW}DURATION MANAGEMENT | ticket {ticket}: invalid candle timestamp "
             f"{current_candle_time!r} ({exc}); skipping safely.{Style.RESET_ALL}"
         )
@@ -1968,7 +2248,8 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
     # intervals have elapsed from this baseline.
     if ticket not in duration_tracking_start_candles:
         if current_tp <= 0 or current_sl <= 0:
-            print(
+            _log_state_once(
+                ("duration_initial_prices_missing", ticket),
                 f"{Fore.YELLOW}DURATION MANAGEMENT | cannot capture original TP/SL "
                 f"for ticket {ticket}; skipping safely.{Style.RESET_ALL}"
             )
@@ -2000,7 +2281,8 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
     # Original levels were captured when the candle baseline was initialized.
     # Subsequent stages always use these stored values, never compounded levels.
     if ticket not in duration_initial_prices:
-        print(
+        _log_state_once(
+            ("duration_initial_prices_missing", ticket),
             f"{Fore.YELLOW}DURATION MANAGEMENT | ticket {ticket}: original TP/SL state missing; "
             f"skipping safely.{Style.RESET_ALL}"
         )
@@ -2025,7 +2307,8 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
                 f"completed:{completed_candles} candles | elapsed:{elapsed_candles:.2f} | POSITION CLOSE REQUEST ACCEPTED{Style.RESET_ALL}"
             )
             return "CLOSED"
-        print(
+        _log_state_once(
+            ("duration_stage3_failed", ticket),
             f"{Fore.YELLOW}DURATION MANAGEMENT | STAGE 3 CLOSE FAILED | "
             f"ticket:{ticket} | completed:{completed_candles} | elapsed:{elapsed_candles:.2f} candles | "
             f"result:{getattr(result, 'comment', 'None')}{Style.RESET_ALL}"
@@ -2033,7 +2316,7 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
         return None
 
     if current_tp <= 0 or current_sl <= 0:
-        print(f"{Fore.YELLOW}DURATION MANAGEMENT | invalid current TP/SL for ticket {ticket}; skipping cycle.{Style.RESET_ALL}")
+        _log_state_once(("duration_current_prices_invalid", ticket), f"{Fore.YELLOW}DURATION MANAGEMENT | invalid current TP/SL for ticket {ticket}; skipping cycle.{Style.RESET_ALL}")
         return None
 
     # Stage 2: set target from ORIGINAL TP and SL from ORIGINAL SL. If Stage 1
@@ -2060,7 +2343,7 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
                     f"SL:{round(current_sl, DIGITS)} -> {round(stage1_sl, DIGITS)}{Style.RESET_ALL}"
                 )
             else:
-                print(f"{Fore.YELLOW}DURATION MANAGEMENT | STAGE 1 MODIFY FAILED | ticket:{ticket} | result:{getattr(stage1_result, 'comment', 'None')}{Style.RESET_ALL}")
+                _log_state_once(("duration_stage1_failed", ticket), f"{Fore.YELLOW}DURATION MANAGEMENT | STAGE 1 MODIFY FAILED | ticket:{ticket} | result:{getattr(stage1_result, 'comment', 'None')}{Style.RESET_ALL}")
             return "OPEN"
 
         new_tp = _duration_tp_from_initial(entry, initial_tp, DURATION_STAGE2_TP_REMAINING_PCT)
@@ -2083,7 +2366,7 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
                 f"SL:{round(current_sl, DIGITS)} -> {round(new_sl, DIGITS)}{Style.RESET_ALL}"
             )
             return "OPEN"
-        print(f"{Fore.YELLOW}DURATION MANAGEMENT | STAGE 2 MODIFY FAILED | ticket:{ticket} | result:{getattr(result, 'comment', 'None')}{Style.RESET_ALL}")
+        _log_state_once(("duration_stage2_failed", ticket), f"{Fore.YELLOW}DURATION MANAGEMENT | STAGE 2 MODIFY FAILED | ticket:{ticket} | result:{getattr(result, 'comment', 'None')}{Style.RESET_ALL}")
         return None
 
     # Stage 1: only once per ticket, even though the main loop polls every 0.5s.
@@ -2108,7 +2391,7 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
                 f"SL:{round(current_sl, DIGITS)} -> {round(new_sl, DIGITS)}{Style.RESET_ALL}"
             )
         else:
-            print(f"{Fore.YELLOW}DURATION MANAGEMENT | STAGE 1 MODIFY FAILED | ticket:{ticket} | result:{getattr(result, 'comment', 'None')}{Style.RESET_ALL}")
+            _log_state_once(("duration_stage1_failed", ticket), f"{Fore.YELLOW}DURATION MANAGEMENT | STAGE 1 MODIFY FAILED | ticket:{ticket} | result:{getattr(result, 'comment', 'None')}{Style.RESET_ALL}")
 
     return "OPEN"
 
@@ -2127,7 +2410,13 @@ def get_second_trade_state(symbol):
     try:
         orders = mt5.orders_get(symbol=symbol)
 
-        if orders is not None:
+        if orders is None:
+            _log_state_once(
+                ("second_trade_state_error", symbol),
+                f"get_second_trade_state: orders_get failed for {symbol}: {mt5.last_error()}"
+            )
+        else:
+            _clear_state_log(("second_trade_state_error", symbol))
             second_orders = [
                 order
                 for order in orders
@@ -2139,7 +2428,8 @@ def get_second_trade_state(symbol):
                 pending_row = second_orders[0]
 
     except BaseException as e:
-        print(
+        _log_state_once(
+            ("second_trade_state_error", symbol),
             "An exception has occurred in "
             f"get_second_trade_state: {str(e)}"
         )
@@ -2331,8 +2621,9 @@ def get_effective_risk_percent(symbol, magic=MAGIC):
 def calculate_risk_based_lot(symbol, direction, entry_price, stop_loss, base_lot, magic=MAGIC):
     """Calculate lot from equity risk budget and MT5's account-currency P/L estimate.
 
-    Returns (lot, risk_percent, tp_streak, risk_cash); lot=None means the trade
-    must be skipped rather than silently rounding up beyond the requested risk.
+    Returns (lot, risk_percent, tp_streak, risk_cash). If the risk-sized lot is
+    below broker minimum, the configured base lot is used as a fixed fallback;
+    lot=None means no valid fallback lot fits broker/margin constraints.
     """
     try:
         entry_price = float(entry_price)
@@ -2374,13 +2665,25 @@ def calculate_risk_based_lot(symbol, direction, entry_price, stop_loss, base_lot
         precision = len(precision_text.split(".")[1]) if "." in precision_text else 0
         lot = round(math.floor(raw_lot / step + 1e-12) * step, precision)
         lot = min(lot, max_lot)
+        minimum_lot_fallback = False
         if lot < min_lot:
-            print(
-                f"RISK SIZING | SKIP {direction} | calculated lot {lot} below broker minimum "
-                f"{min_lot}; refusing to round up and exceed risk budget. "
-                f"Equity:{equity:.2f} Risk:{risk_pct:.2f}% ({risk_cash:.2f})"
-            )
-            return None, risk_pct, streak, risk_cash
+            # A risk-sized volume below the broker minimum must not silently
+            # disable trading. Fall back to the configured fixed base lot
+            # (normally LOT=0.01), raised only when the broker itself requires
+            # a larger minimum/step. Margin is still checked below.
+            requested_fallback = max(float(base_lot), min_lot)
+            fallback_steps = math.ceil(requested_fallback / step - 1e-12)
+            fallback_lot = round(fallback_steps * step, precision)
+            if fallback_lot < min_lot:
+                fallback_lot = round(math.ceil(min_lot / step - 1e-12) * step, precision)
+            if fallback_lot > max_lot:
+                print(
+                    f"RISK SIZING | SKIP {direction} | fixed fallback lot {fallback_lot} "
+                    f"exceeds broker maximum {max_lot}."
+                )
+                return None, risk_pct, streak, risk_cash
+            lot = fallback_lot
+            minimum_lot_fallback = True
 
         # Check free margin and reduce by broker volume step if needed.
         if free_margin <= 0:
@@ -2398,6 +2701,13 @@ def calculate_risk_based_lot(symbol, direction, entry_price, stop_loss, base_lot
             return None, risk_pct, streak, risk_cash
 
         estimated_loss = abs(float(mt5.order_calc_profit(order_type, symbol, lot, entry_price, stop_loss)))
+        if minimum_lot_fallback:
+            print(
+                f"RISK SIZING | MINIMUM-LOT FALLBACK | {direction} | "
+                f"equity:{equity:.2f} | calculated lot:{raw_lot:.5f} is below "
+                f"broker minimum:{min_lot} | using fixed fallback lot:{lot} "
+                f"(configured base lot:{base_lot})."
+            )
         print(
             f"RISK SIZING | {direction} | equity:{equity:.2f} | risk:{risk_pct:.2f}% "
             f"({risk_cash:.2f}) | consecutive TP:{streak} | entry:{entry_price:.{DIGITS}f} "
@@ -2562,41 +2872,40 @@ def Strategy(
                 )
 
                 if state is None or not state.get("query_ok", False):
-                    print(
-                        f"{Fore.YELLOW}LIMIT ORDER EXPIRY UNCONFIRMED | "
-                        f"ticket:{ticket} | MT5 state unavailable; keeping local "
-                        f"setup to avoid losing a possible fill."
-                        f"{Style.RESET_ALL}"
+                    _log_state_once(
+                        ("limit_expiry_unconfirmed", ticket),
+                        f"{Fore.YELLOW}LIMIT ORDER EXPIRY UNCONFIRMED | ticket:{ticket} | MT5 state unavailable; keeping local setup to avoid losing a possible fill.{Style.RESET_ALL}"
                     )
                     # Keep pending_setup. The next polling cycle will reconcile
                     # again; no replacement order can be submitted meanwhile.
 
                 elif state.get("position") is not None:
-                    print(
-                        f"{Fore.GREEN}LIMIT ORDER FILLED DURING EXPIRY/CANCEL | "
-                        f"ticket:{ticket} | preserving setup for position-state "
-                        f"reconciliation."
-                        f"{Style.RESET_ALL}"
+                    _clear_state_log(("limit_expiry_unconfirmed", ticket))
+                    _clear_state_log(("limit_expiry_cancel_unconfirmed", ticket))
+                    _log_state_once(
+                        ("limit_filled_during_expiry", ticket),
+                        f"{Fore.GREEN}LIMIT ORDER FILLED DURING EXPIRY/CANCEL | ticket:{ticket} | preserving setup for position-state reconciliation.{Style.RESET_ALL}"
                     )
                     # Keep pending_setup so the main loop's existing
                     # position_exists and not status handler can promote this
                     # fill to an active SP2L position.
 
                 elif state.get("order") is not None:
-                    print(
-                        f"{Fore.YELLOW}LIMIT ORDER CANCEL NOT CONFIRMED | "
-                        f"ticket:{ticket} | order still exists; will retry."
-                        f"{Style.RESET_ALL}"
+                    _clear_state_log(("limit_expiry_unconfirmed", ticket))
+                    _log_state_once(
+                        ("limit_expiry_cancel_unconfirmed", ticket),
+                        f"{Fore.YELLOW}LIMIT ORDER CANCEL NOT CONFIRMED | ticket:{ticket} | order still exists; will retry.{Style.RESET_ALL}"
                     )
                     # Cancel may have returned Invalid request because the
                     # order changed state or the request did not settle.
                     # Do not falsely report it as cancelled.
 
                 else:
-                    print(
-                        f"{Fore.YELLOW}LIMIT ORDER EXPIRED -> MT5 confirms "
-                        f"no pending order and no open position."
-                        f"{Style.RESET_ALL}"
+                    _clear_state_log(("limit_expiry_unconfirmed", ticket))
+                    _clear_state_log(("limit_expiry_cancel_unconfirmed", ticket))
+                    _log_state_once(
+                        ("limit_expired_confirmed", ticket),
+                        f"{Fore.YELLOW}LIMIT ORDER EXPIRED -> MT5 confirms no pending order and no open position.{Style.RESET_ALL}"
                     )
                     pending_setup = None
 
@@ -2632,6 +2941,32 @@ def Strategy(
                                 f"{Style.RESET_ALL}"
                             )
                         else:
+                            replacement_lot = lot
+                            if not USE_FIXED_LOT:
+                                replacement_lot, _risk_pct, _tp_streak, _risk_cash = calculate_risk_based_lot(
+                                    symbol, direction, new_limit_price, sl, lot, magic=MAGIC
+                                )
+                                if replacement_lot is None:
+                                    # Do not cancel a valid server-side order if
+                                    # the replacement cannot be sized safely.
+                                    # Mark this reference candle as processed and
+                                    # retry only when the next candle advances.
+                                    pending_setup["limit_reference_time"] = result.get("limit_reference_time")
+                                    print(
+                                        f"{Fore.YELLOW}LIMIT ORDER REPRICE SKIPPED | {direction} | "
+                                        f"dynamic lot could not satisfy broker/margin constraints; "
+                                        f"existing pending order retained.{Style.RESET_ALL}"
+                                    )
+                                    return (
+                                        preBuy,
+                                        preSell,
+                                        status,
+                                        sl,
+                                        tp,
+                                        pending_setup,
+                                        None
+                                    )
+
                             # Replace the pending order once per completed reference candle.
                             # This avoids TRADE_ACTION_MODIFY, which some MT5 servers may
                             # reject for price/freeze/stops-level reasons. We cancel the
@@ -2656,12 +2991,12 @@ def Strategy(
                             )
 
                             if state is None or not state.get("query_ok", False):
-                                print(
-                                    f"{Fore.YELLOW}LIMIT ORDER REPLACE UNKNOWN -> "
-                                    f"state preserved; no duplicate order sent"
-                                    f"{Style.RESET_ALL}"
+                                _log_state_once(
+                                    ("limit_replace_state_unknown", old_ticket, result.get("limit_reference_time")),
+                                    f"{Fore.YELLOW}LIMIT ORDER REPLACE UNKNOWN -> state preserved; no duplicate order sent{Style.RESET_ALL}"
                                 )
                             elif state.get("position") is not None:
+                                _clear_state_log(("limit_replace_state_unknown", old_ticket, result.get("limit_reference_time")))
                                 last_setup_time = pending_setup["setup_time"]
                                 last_setup_time_ref[0] = last_setup_time
                                 pending_setup = None
@@ -2671,6 +3006,7 @@ def Strategy(
                                     f"{Style.RESET_ALL}"
                                 )
                             elif state.get("order") is not None:
+                                _clear_state_log(("limit_replace_state_unknown", old_ticket, result.get("limit_reference_time")))
                                 # Cancellation was rejected or has not settled yet.
                                 # Keep the existing ticket; retry on a later candle.
                                 pending_setup["limit_order_ticket"] = int(state["order"].ticket)
@@ -2682,6 +3018,7 @@ def Strategy(
                                     f"{Style.RESET_ALL}"
                                 )
                             elif not cancel_ok:
+                                _clear_state_log(("limit_replace_state_unknown", old_ticket, result.get("limit_reference_time")))
                                 # The order is absent now, but cancellation response was
                                 # not confirmed. Safe to place only after the state query
                                 # has established both order and position are absent.
@@ -2692,6 +3029,7 @@ def Strategy(
                                 )
                                 pending_setup["limit_order_placed"] = False
                             else:
+                                _clear_state_log(("limit_replace_state_unknown", old_ticket, result.get("limit_reference_time")))
                                 pending_setup["limit_order_placed"] = False
 
                             if pending_setup is not None and not pending_setup.get("limit_order_placed", False):
@@ -2704,7 +3042,7 @@ def Strategy(
                                     symbol,
                                     direction == "BUY",
                                     direction == "SELL",
-                                    lot,
+                                    replacement_lot,
                                     replacement_tp,
                                     sl,
                                     MAGIC,
@@ -2960,13 +3298,14 @@ def Strategy(
 # SUPPORT / RESISTANCE FILTER
 # ============================================================
 _sr_last_unavailable_log = 0.0
+_sr_unavailable_signature = None
 _sr_last_file_mtime_ns = None
 _sr_cached_payload = None
 
 
 def read_sr_levels(status_file=None, log_unavailable=True):
     """Read the shared SR JSON safely; never block the trading loop."""
-    global _sr_last_unavailable_log, _sr_last_file_mtime_ns, _sr_cached_payload
+    global _sr_last_unavailable_log, _sr_unavailable_signature, _sr_last_file_mtime_ns, _sr_cached_payload
     status_file = status_file or SR_STATUS_FILE
     try:
         stat = os.stat(status_file)
@@ -2984,16 +3323,18 @@ def read_sr_levels(status_file=None, log_unavailable=True):
             raise ValueError(f"stale_data:{int(age)}s")
         if payload.get("symbol") != SYMBOL:
             raise ValueError(f"symbol_mismatch:{payload.get('symbol')}")
+        _sr_unavailable_signature = None
         return payload, None
     except Exception as exc:
         now = time_module.time()
-        if (
-            log_unavailable
-            and now - _sr_last_unavailable_log >= SR_UNAVAILABLE_LOG_INTERVAL_SECONDS
-        ):
+        error_text = str(exc)
+        error_category = error_text.split(":", 1)[0] if error_text.startswith("stale_data:") else error_text
+        signature = ("UNAVAILABLE", error_category)
+        if log_unavailable and signature != _sr_unavailable_signature:
             print(f"{Fore.YELLOW}SR FILTER DATA UNAVAILABLE | {exc} | fail-open; entries remain eligible.{Style.RESET_ALL}")
             _sr_last_unavailable_log = now
-        return None, str(exc)
+            _sr_unavailable_signature = signature
+        return None, error_text
 
 
 def evaluate_sr_entry(direction, entry, sl, tp):
@@ -3157,9 +3498,35 @@ def monitor_sr_status(force=False):
     _sr_status_last_signature = signature
 
 
-def log_sr_decision(direction, entry, sl, tp, level, log_only=True):
+_sr_decision_logged_signatures = set()
+_SR_DECISION_LOG_CACHE_MAX = 2000
+
+
+def log_sr_decision(direction, entry, sl, tp, level, log_only=True, setup_time=None, entry_time=None):
+    def _rounded(value):
+        try:
+            return round(float(value), DIGITS)
+        except (TypeError, ValueError):
+            return str(value)
+
+    signature = (
+        str(setup_time),
+        str(entry_time),
+        str(direction),
+        str(level.get("type", "")).upper(),
+        _rounded(level.get("price")),
+        str(level.get("timeframe", "")),
+        bool(log_only),
+    )
+    if signature in _sr_decision_logged_signatures:
+        return False
+    if len(_sr_decision_logged_signatures) >= _SR_DECISION_LOG_CACHE_MAX:
+        _sr_decision_logged_signatures.clear()
+    _sr_decision_logged_signatures.add(signature)
+
     print()
     print(f"{Fore.YELLOW if log_only else Fore.RED}SR FILTER {'LOG ONLY' if log_only else 'BLOCKED'} | {direction}{Style.RESET_ALL}")
+    print(f"Signal candle   : {entry_time if entry_time is not None else 'UNKNOWN'} (chart/server time)")
     print(f"Entry           : {round(float(entry), DIGITS)}")
     print(f"SL / TP         : {round(float(sl), DIGITS)} / {round(float(tp), DIGITS)}")
     print(f"Blocking level  : {level.get('type')} @ {round(float(level.get('price')), DIGITS)}")
@@ -3168,6 +3535,187 @@ def log_sr_decision(direction, entry, sl, tp, level, log_only=True):
     print(f"Available space : {round(float(level.get('available_space')), DIGITS)}")
     print(f"Required space  : {round(float(level.get('required_space')), DIGITS)}")
     print("Action          : WOULD BLOCK (log-only)" if log_only else "Action          : ENTRY BLOCKED")
+    return True
+
+
+# ============================================================
+# MARKET STATUS FILTER
+# ============================================================
+_market_status_last_file_mtime_ns = None
+_market_status_cached_payload = None
+_market_status_last_unavailable_signature = None
+_market_status_last_check = 0.0
+_market_status_last_signature = None
+_market_status_decision_logged_signatures = set()
+_MARKET_STATUS_DECISION_LOG_CACHE_MAX = 2000
+_market_status_chart_time = None
+
+
+def _market_status_log_time(chart_time=None):
+    """Return the latest MT5 chart candle time, never the PC local time."""
+    value = chart_time if chart_time is not None else _market_status_chart_time
+    if value is None:
+        return "CHART TIME UNAVAILABLE"
+    try:
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime()
+        if isinstance(value, datetime):
+            return value.strftime("%Y-%m-%d %H:%M:%S")
+        return pd.Timestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(value)
+
+
+def read_market_status(status_file=None, log_unavailable=True):
+    """Read and validate market_status.json. Missing/stale data fails open."""
+    global _market_status_last_file_mtime_ns
+    global _market_status_cached_payload, _market_status_last_unavailable_signature
+
+    status_file = status_file or MARKET_STATUS_FILE
+    try:
+        stat = os.stat(status_file)
+        if (
+            _market_status_last_file_mtime_ns == stat.st_mtime_ns
+            and _market_status_cached_payload is not None
+        ):
+            payload = _market_status_cached_payload
+        else:
+            with open(status_file, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            if not isinstance(payload, dict):
+                raise ValueError("invalid_json_root")
+            _market_status_last_file_mtime_ns = stat.st_mtime_ns
+            _market_status_cached_payload = payload
+
+        if payload.get("module") != "market_status":
+            raise ValueError(f"module_mismatch:{payload.get('module')}")
+        if payload.get("symbol") != SYMBOL:
+            raise ValueError(f"symbol_mismatch:{payload.get('symbol')}")
+
+        updated_at = payload.get("updated_at")
+        if not updated_at:
+            raise ValueError("missing_updated_at")
+        updated_dt = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+        if updated_dt.tzinfo is None:
+            updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+        age = max(0.0, (datetime.now(timezone.utc) - updated_dt.astimezone(timezone.utc)).total_seconds())
+        if age > MARKET_STATUS_MAX_AGE_SECONDS:
+            raise ValueError(f"stale_data:{int(age)}s")
+
+        if not isinstance(payload.get("allow_buy"), bool):
+            raise ValueError("missing_or_invalid_allow_buy")
+        if not isinstance(payload.get("allow_sell"), bool):
+            raise ValueError("missing_or_invalid_allow_sell")
+
+        _market_status_last_unavailable_signature = None
+        return payload, None
+
+    except Exception as exc:
+        error_text = str(exc)
+        error_category = (
+            error_text.split(":", 1)[0]
+            if error_text.startswith("stale_data:")
+            else error_text
+        )
+        signature = ("UNAVAILABLE", error_category)
+        if log_unavailable and signature != _market_status_last_unavailable_signature:
+            print(
+                f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS DATA UNAVAILABLE | {error_text} | "
+                f"fail-open; entries remain eligible.{Style.RESET_ALL}"
+            )
+            _market_status_last_unavailable_signature = signature
+        return None, error_text
+
+
+def monitor_market_status(force=False):
+    """Log Market Status feed health and permissions only on state changes."""
+    global _market_status_last_check, _market_status_last_signature
+
+    if not USE_MARKET_STATUS_FILTER:
+        return
+
+    now = time_module.time()
+    if (
+        not force
+        and _market_status_last_check
+        and now - _market_status_last_check < MARKET_STATUS_STATUS_LOG_INTERVAL_SECONDS
+    ):
+        return
+    _market_status_last_check = now
+
+    payload, error = read_market_status(log_unavailable=False)
+    if payload is None:
+        error_text = str(error)
+        error_category = (
+            error_text.split(":", 1)[0]
+            if error_text.startswith("stale_data:")
+            else error_text
+        )
+        signature = ("UNAVAILABLE", error_category)
+        if force or signature != _market_status_last_signature:
+            print(
+                f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS | UNAVAILABLE | {error} | "
+                f"file={MARKET_STATUS_FILE} | fail-open; entries remain eligible."
+                f"{Style.RESET_ALL}"
+            )
+        _market_status_last_signature = signature
+        return
+
+    signature = (
+        "OK",
+        str(payload.get("market_state", "UNKNOWN")),
+        str(payload.get("trend_strength", "UNKNOWN")),
+        bool(payload["allow_buy"]),
+        bool(payload["allow_sell"]),
+        str(payload.get("reason", "")),
+    )
+    if force or signature != _market_status_last_signature:
+        mode = "LOG ONLY" if MARKET_STATUS_FILTER_LOG_ONLY else "BLOCKING"
+        print(
+            f"{Fore.GREEN}[{_market_status_log_time()}] MARKET STATUS | OK | "
+            f"state={payload.get('market_state', 'UNKNOWN')} | "
+            f"strength={payload.get('trend_strength', 'UNKNOWN')} | "
+            f"BUY={'ALLOW' if payload['allow_buy'] else 'BLOCK'} | "
+            f"SELL={'ALLOW' if payload['allow_sell'] else 'BLOCK'} | "
+            f"score={payload.get('permission_score', 'N/A')} | "
+            f"mode={mode} | updated_at={payload.get('updated_at', 'unknown')}"
+            f"{Style.RESET_ALL}"
+        )
+    _market_status_last_signature = signature
+
+
+def log_market_status_decision(direction, payload, log_only=True, setup_time=None, entry_time=None):
+    """Log the Market Status decision once for each distinct SP2L setup."""
+    allowed_key = "allow_buy" if direction == "BUY" else "allow_sell"
+    allowed = bool(payload.get(allowed_key, False))
+    signature = (
+        str(setup_time), str(entry_time), str(direction), allowed,
+        str(payload.get("market_state", "UNKNOWN")),
+        str(payload.get("reason", "")), bool(log_only)
+    )
+    if signature in _market_status_decision_logged_signatures:
+        return allowed, False
+    if len(_market_status_decision_logged_signatures) >= _MARKET_STATUS_DECISION_LOG_CACHE_MAX:
+        _market_status_decision_logged_signatures.clear()
+    _market_status_decision_logged_signatures.add(signature)
+
+    blocked = not allowed
+    heading = (
+        "WOULD BLOCK (LOG ONLY)" if blocked and log_only
+        else "ENTRY BLOCKED" if blocked
+        else "ENTRY ALLOWED"
+    )
+    color = Fore.YELLOW if blocked and log_only else Fore.RED if blocked else Fore.GREEN
+    print()
+    print(f"{color}[{_market_status_log_time()}] MARKET STATUS FILTER | {heading} | {direction}{Style.RESET_ALL}")
+    print(f"Setup time      : {setup_time if setup_time is not None else 'UNKNOWN'}")
+    print(f"Signal time     : {entry_time if entry_time is not None else 'UNKNOWN'}")
+    print(f"Market state    : {payload.get('market_state', 'UNKNOWN')} / {payload.get('trend_strength', 'UNKNOWN')}")
+    print(f"BUY / SELL      : {payload.get('allow_buy')} / {payload.get('allow_sell')}")
+    print(f"Permission score: {payload.get('permission_score', 'N/A')}")
+    print(f"Reason          : {payload.get('reason', 'N/A')}")
+    print(f"Action          : {'WOULD BLOCK (log-only)' if blocked and log_only else 'ENTRY BLOCKED' if blocked else 'ENTRY ALLOWED'}")
+    return allowed, True
 
 
 # ============================================================
@@ -3175,48 +3723,88 @@ def log_sr_decision(direction, entry, sl, tp, level, log_only=True):
 # ============================================================
 
 def read_news_status(status_file, previous_state=None):
-    """Read news_status.json safely and validate freshness."""
+    """Read news_status.json with short retries for transient Windows file races.
+
+    The last valid cached state is retained on failure, but marked unavailable;
+    callers must not treat a stale cached False as permission to enter a trade.
+    """
     if previous_state is None:
-        previous_state = {"high_impact": False, "event_id": None, "event": "", "currency": "", "event_time_broker": "", "block_start": "", "block_end": "", "updated_at": "", "source": "", "error": ""}
-    try:
-        stat = os.stat(status_file)
-        mtime_ns = stat.st_mtime_ns
-        age_seconds = max(0.0, time_module.time() - stat.st_mtime)
-    except FileNotFoundError:
-        state=dict(previous_state); state["error"]="file_not_found"; state["_available"]=False; return state,False,False
-    except BaseException as e:
-        state=dict(previous_state); state["error"]=f"stat_error:{e}"; state["_available"]=False; return state,False,False
-    if previous_state.get("_mtime_ns") == mtime_ns:
-        # The monitor normally refreshes on a 60-minute cadence. During the
-        # refresh there can be a few seconds where the old JSON is just over
-        # the nominal age limit. Keep the feed available during this short
-        # hand-off instead of generating a false outage message.
-        effective_max_age = (
-            NEWS_STATUS_MAX_AGE_SECONDS
-            + NEWS_STATUS_REFRESH_GRACE_SECONDS
-        )
-        if age_seconds <= effective_max_age:
-            previous_state["_available"] = True
-            previous_state["_age_seconds"] = int(age_seconds)
-            previous_state["error"] = ""
-            return previous_state, False, True
-        state = dict(previous_state)
-        state["error"] = f"stale_{int(age_seconds)}s"
-        state["_available"] = False
-        state["_age_seconds"] = int(age_seconds)
-        return state, False, False
-    try:
-        with open(status_file,"r",encoding="utf-8") as f: state=json.load(f)
-        if not isinstance(state,dict): raise ValueError("news status JSON is not an object")
-        if "high_impact" not in state: raise ValueError("missing required field: high_impact")
-        if not isinstance(state.get("high_impact"),bool): raise ValueError("high_impact must be boolean")
-        if "updated_at" not in state or not str(state.get("updated_at") or "").strip(): raise ValueError("updated_at is missing or empty")
-        merged=dict(previous_state); merged.update(state); merged["_mtime_ns"]=mtime_ns; merged["_age_seconds"]=int(age_seconds)
-        if age_seconds > NEWS_STATUS_MAX_AGE_SECONDS:
-            merged["error"]=f"stale_{int(age_seconds)}s"; merged["_available"]=False; return merged,True,False
-        merged["error"]=""; merged["_available"]=True; return merged,True,True
-    except BaseException as e:
-        state=dict(previous_state); state["error"]=f"invalid_status:{e}"; state["_available"]=False; return state,False,False
+        previous_state = {
+            "high_impact": False, "event_id": None, "event": "",
+            "currency": "", "event_time_broker": "", "block_start": "",
+            "block_end": "", "updated_at": "", "source": "", "error": ""
+        }
+
+    retry_delays = (0.05, 0.10)  # 3 total attempts; no meaningful loop delay
+    last_error = "unknown_read_error"
+
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            stat_before = os.stat(status_file)
+            mtime_ns = stat_before.st_mtime_ns
+            age_seconds = max(0.0, time_module.time() - stat_before.st_mtime)
+
+            if previous_state.get("_mtime_ns") == mtime_ns:
+                effective_max_age = (
+                    NEWS_STATUS_MAX_AGE_SECONDS
+                    + NEWS_STATUS_REFRESH_GRACE_SECONDS
+                )
+                if age_seconds <= effective_max_age:
+                    state = dict(previous_state)
+                    state["_available"] = True
+                    state["_age_seconds"] = int(age_seconds)
+                    state["error"] = ""
+                    return state, False, True
+                state = dict(previous_state)
+                state["error"] = f"stale_{int(age_seconds)}s"
+                state["_available"] = False
+                state["_age_seconds"] = int(age_seconds)
+                return state, False, False
+
+            # Read and then verify that the file was not atomically replaced
+            # between stat() and open()/json.load(). If it was, retry the read.
+            with open(status_file, "r", encoding="utf-8") as f:
+                loaded_state = json.load(f)
+
+            if not isinstance(loaded_state, dict):
+                raise ValueError("news status JSON is not an object")
+            if "high_impact" not in loaded_state:
+                raise ValueError("missing required field: high_impact")
+            if not isinstance(loaded_state.get("high_impact"), bool):
+                raise ValueError("high_impact must be boolean")
+            if not str(loaded_state.get("updated_at") or "").strip():
+                raise ValueError("updated_at is missing or empty")
+
+            stat_after = os.stat(status_file)
+            if stat_after.st_mtime_ns != mtime_ns:
+                raise OSError("news status file changed during read; retrying")
+
+            age_seconds = max(0.0, time_module.time() - stat_after.st_mtime)
+            merged = dict(previous_state)
+            merged.update(loaded_state)
+            merged["_mtime_ns"] = stat_after.st_mtime_ns
+            merged["_age_seconds"] = int(age_seconds)
+
+            if age_seconds > NEWS_STATUS_MAX_AGE_SECONDS:
+                merged["error"] = f"stale_{int(age_seconds)}s"
+                merged["_available"] = False
+                return merged, True, False
+
+            merged["error"] = ""
+            merged["_available"] = True
+            return merged, True, True
+
+        except Exception as exc:
+            last_error = f"invalid_status:{type(exc).__name__}: {exc}"
+            if attempt < len(retry_delays):
+                time_module.sleep(retry_delays[attempt])
+
+    # Keep the last valid data for diagnostics/state continuity, but explicitly
+    # mark it unavailable so the news filter's existing fail-safe path applies.
+    state = dict(previous_state)
+    state["error"] = last_error
+    state["_available"] = False
+    return state, False, False
 
 
 def _news_close_position(position):
@@ -3587,14 +4175,14 @@ last_news_unavailable_log_time = None
 # Local news JSON is inspected at most once per minute.
 last_news_file_check_time = 0.0
 
-# Entry-filter logging is de-duplicated so the 0.5-second loop does not
-# print the same block message continuously.
+# Entry-filter status is logged once when a block period begins.
+# The reason is reset as soon as entries become allowed again.
 last_entry_filter_log_reason = None
-last_entry_filter_log_candle = None
 
-# Initial SR feed check happens once at startup, before waiting for a trade
-# setup and independently of the internet connectivity check.
+# Initial SR and Market Status feed checks happen once at startup, before
+# waiting for a trade setup and independently of the internet check.
 monitor_sr_status(force=True)
+monitor_market_status(force=True)
 
 while True:
 
@@ -3603,6 +4191,7 @@ while True:
     # Periodically detect JSON creation, deletion, updates, and stale data even
     # when no BUY/SELL setup is generated.
     monitor_sr_status()
+    monitor_market_status()
 
     if internet() is True:
 
@@ -3639,11 +4228,7 @@ while True:
                 now_log = time_module.time()
                 if not news_available:
                     reason = str(news_state.get("error", "unavailable"))
-                    should_log = (
-                        last_news_status_available is not False
-                        or last_news_unavailable_log_time is None
-                        or now_log - last_news_unavailable_log_time >= NEWS_UNAVAILABLE_LOG_INTERVAL_SECONDS
-                    )
+                    should_log = last_news_status_available is not False
                     if should_log:
                         print(
                             f"{Fore.RED}NEWS FILTER | "
@@ -3723,14 +4308,14 @@ while True:
 
             if not selected:
 
-                print(
-                    f"\nERROR - Failed to select "
-                    f"'{symbol}' in MetaTrader 5 "
-                    f"with error :",
-                    mt5.last_error()
+                _log_state_once(
+                    ("symbol_select_failed", symbol),
+                    f"\nERROR - Failed to select '{symbol}' in MetaTrader 5 "
+                    f"with error : {mt5.last_error()}"
                 )
-
                 continue
+
+            _clear_state_log(("symbol_select_failed", symbol))
 
             # =================================================
             # CHECK EXISTING POSITION
@@ -3900,7 +4485,7 @@ while True:
                     print(
                         "Abnormally position: "
                         "you have an open position "
-                        "with OPTIMIZED SP2L TRADER VER12.0 "
+                        "with OPTIMIZED SP2L TRADER VER13.0 "
                         "but the status key is False!!"
                     )
 
@@ -3926,6 +4511,9 @@ while True:
 
             if current_candle_time is None:
                 continue
+
+            # Use the timestamp from the MT5 chart data for Market Status logs.
+            _market_status_chart_time = current_candle_time
 
             # =================================================
             # FULL PROCESSING ONLY ON CANDLE CHANGE
@@ -4046,23 +4634,23 @@ while True:
                 second_setup = None
                 second_pullback_touched = False
 
-                if (
-                    last_entry_filter_log_reason != entry_block_reason
-                    or last_entry_filter_log_candle != current_candle_time
-                ):
+                if last_entry_filter_log_reason != entry_block_reason:
                     print(
                         f"{Fore.YELLOW}ENTRY FILTER ACTIVE | "
                         f"{entry_block_reason} -> new entries blocked"
                         f"{Style.RESET_ALL}"
                     )
                     last_entry_filter_log_reason = entry_block_reason
-                    last_entry_filter_log_candle = current_candle_time
 
                 elapsed = time_module.perf_counter() - loop_start_time
                 remaining = LOOP_SECONDS - elapsed
                 if remaining > 0:
                     time_module.sleep(remaining)
                 continue
+
+            # The blocked period has ended. Reset the one-time log guard so
+            # the next blocked period can produce a fresh status message.
+            last_entry_filter_log_reason = None
 
             # =================================================
             # STRATEGY
@@ -4106,6 +4694,71 @@ while True:
                 sl = trade_setup["sl"]
                 tp = trade_setup["tp"]
 
+                # Check Market Status for every proposed entry and every LIMIT
+                # repricing. LOG-ONLY reports the decision without changing
+                # execution; blocking mode is explicitly opt-in.
+                if USE_MARKET_STATUS_FILTER:
+                    market_payload, market_error = read_market_status()
+                    if market_payload is not None:
+                        market_allowed, _market_logged = log_market_status_decision(
+                            direction,
+                            market_payload,
+                            log_only=MARKET_STATUS_FILTER_LOG_ONLY,
+                            setup_time=trade_setup.get("setup_time"),
+                            entry_time=trade_setup.get("entry_time")
+                        )
+                        if not market_allowed and not MARKET_STATUS_FILTER_LOG_ONLY:
+                            # If a previously placed LIMIT order is being
+                            # repriced, cancel it and verify server state first.
+                            if trade_setup.get("limit_order_update", False) and pending_setup is not None:
+                                ticket = pending_setup.get("limit_order_ticket")
+                                if ticket is not None:
+                                    Meta.run(
+                                        symbol, False, False, lot, magic=MAGIC,
+                                        pending_action="cancel", pending_ticket=ticket
+                                    )
+                                state = Meta.run(
+                                    symbol, False, False, lot,
+                                    magic=MAGIC, pending_action="state"
+                                )
+                                if (
+                                    state is not None
+                                    and state.get("query_ok", False)
+                                    and state.get("order") is None
+                                    and state.get("position") is None
+                                ):
+                                    _clear_state_log((
+                                        "market_status_cancel_unconfirmed",
+                                        str(trade_setup.get("setup_time")), ticket
+                                    ))
+                                    pending_setup = None
+                                    last_setup_time = trade_setup.get("setup_time", last_setup_time)
+                                    last_setup_time_ref[0] = last_setup_time
+                                    trade_setup = None
+                                else:
+                                    _log_state_once(
+                                        (
+                                            "market_status_cancel_unconfirmed",
+                                            str(trade_setup.get("setup_time")), ticket
+                                        ),
+                                        f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
+                                    )
+                                    trade_setup = None
+                            else:
+                                setup_time_to_consume = trade_setup.get("setup_time")
+                                if setup_time_to_consume is not None:
+                                    last_setup_time = setup_time_to_consume
+                                    last_setup_time_ref[0] = setup_time_to_consume
+                                pending_setup = None
+                                trade_setup = None
+
+                            if trade_setup is None:
+                                elapsed = time_module.perf_counter() - loop_start_time
+                                remaining = LOOP_SECONDS - elapsed
+                                if remaining > 0:
+                                    time_module.sleep(remaining)
+                                continue
+
                 # Check SR on every proposed entry and every LIMIT repricing.
                 # Log-only is the safe initial rollout; live blocking is opt-in.
                 sr_should_check = (
@@ -4120,7 +4773,12 @@ while True:
                 if sr_should_check:
                     sr_level = evaluate_sr_entry(direction, entry, sl, tp)
                     if sr_level is not None:
-                        log_sr_decision(direction, entry, sl, tp, sr_level, log_only=SR_FILTER_LOG_ONLY)
+                        log_sr_decision(
+                            direction, entry, sl, tp, sr_level,
+                            log_only=SR_FILTER_LOG_ONLY,
+                            setup_time=trade_setup.get("setup_time"),
+                            entry_time=trade_setup.get("entry_time")
+                        )
                         if not SR_FILTER_LOG_ONLY:
                             # If this was an existing pending order being repriced,
                             # cancel and reconcile it before discarding local state.
@@ -4130,18 +4788,25 @@ while True:
                                     Meta.run(symbol, False, False, lot, magic=MAGIC, pending_action="cancel", pending_ticket=ticket)
                                 state = Meta.run(symbol, False, False, lot, magic=MAGIC, pending_action="state")
                                 if state is not None and state.get("query_ok", False) and state.get("order") is None and state.get("position") is None:
+                                    _clear_state_log(("sr_cancel_unconfirmed", str(trade_setup.get("setup_time")), ticket))
                                     pending_setup = None
                                     last_setup_time = trade_setup.get("setup_time", last_setup_time)
                                     last_setup_time_ref[0] = last_setup_time
                                     trade_setup = None
                                 else:
-                                    print(f"{Fore.YELLOW}SR FILTER: pending order cancellation not confirmed; retaining setup for reconciliation.{Style.RESET_ALL}")
+                                    _log_state_once(
+                                        ("sr_cancel_unconfirmed", str(trade_setup.get("setup_time")), ticket),
+                                        f"{Fore.YELLOW}SR FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
+                                    )
                                     trade_setup = None
                             else:
                                 setup_time_to_consume = trade_setup.get("setup_time")
                                 if setup_time_to_consume is not None:
                                     last_setup_time = setup_time_to_consume
                                     last_setup_time_ref[0] = setup_time_to_consume
+                                # A blocked setup is terminal: do not leave its
+                                # local pending state available for another order attempt.
+                                pending_setup = None
                                 trade_setup = None
                             if trade_setup is None:
                                 elapsed = time_module.perf_counter() - loop_start_time
@@ -4237,23 +4902,27 @@ while True:
                         enabled=True, tp_r=TP_R, signal_entry=limit_price
                     )
 
+                    limit_wait_key = (
+                        "limit_price_wait",
+                        str(trade_setup.get("setup_time")),
+                        str(direction)
+                    )
                     if not _limit_order_price_is_valid(symbol, direction, limit_price):
-                        if pending_setup is None or not pending_setup.get("limit_price_wait_logged", False):
-                            print(
-                                f"{Fore.YELLOW}LIMIT ORDER WAITING | {direction} | "
-                                f"price:{round(limit_price, DIGITS)} moved to the wrong side of market; "
-                                f"setup retained for retry.{Style.RESET_ALL}"
-                            )
+                        _log_state_once(
+                            limit_wait_key,
+                            f"{Fore.YELLOW}LIMIT ORDER WAITING | {direction} | "
+                            f"price:{round(limit_price, DIGITS)} is temporarily on the wrong side of market; "
+                            f"setup retained for retry.{Style.RESET_ALL}"
+                        )
                         # The quote may have crossed between Strategy's pre-check
                         # and this final execution check. Keep the setup alive so
                         # the next poll can retry; do not consume the setup here.
-                        if pending_setup is not None:
-                            pending_setup["limit_price_wait_logged"] = True
                         trade_setup = None
-                        # Skip this submission only; pending_setup remains active.
-                        # The loop's normal cadence performs the next retry.
                         continue
 
+                    # The quote is valid at the actual submission check; allow
+                    # this same setup to report a future independent wait event.
+                    _clear_state_log(limit_wait_key)
                     result = Meta.run(
                         symbol,
                         direction == "BUY",
