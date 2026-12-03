@@ -6,7 +6,7 @@ __author__ = "Alireza Sadabadi"
 __copyright__ = "Copyright (c) 2026 Alireza Sadabadi. All rights reserved."
 __credits__ = ["Alireza Sadabadi"]
 __license__ = "Apache"
-__version__ = "1.5"
+__version__ = "1.5.2-ATOMIC-RETRY"
 __maintainer__ = "Alireza Sadabadi"
 __email__ = "alirezasadabady@gmail.com"
 __status__ = "Test"
@@ -15,6 +15,7 @@ __doc__ = "you can see the tutorials in https://youtube.com/@alirezasadabadi?si=
 import json
 import os
 import time
+import tempfile
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import requests
@@ -26,7 +27,7 @@ colorama_init(autoreset=True)
 # SETTINGS
 # ============================================================
 BROKER_TIMEZONE = "Europe/Moscow (UTC+2)"
-# MT5/trading bot chart time: Moscow time, UTC+3. Moscow no longer observes DST.
+# MT5/trading bot chart time: Moscow time, UTC+2. Moscow no longer observes DST.
 BROKER_TZ = timezone(timedelta(hours=2), name="MSK")
 # PersianFX returns naive event date/time in Iran local time (IRST, UTC+3:30).
 # Iran has no seasonal DST changes since 2022; use this fixed offset for calendar times.
@@ -51,6 +52,10 @@ NEAR_EVENT_MINUTES = 60
 VERY_NEAR_EVENT_MINUTES = 30
 IMMINENT_MINUTES = 10
 ACTIVE_EVENT_REFRESH_SECONDS = 60
+
+# Recalculate and rewrite the local news status between provider polls.
+# This performs NO network requests; it uses the last valid calendar in memory.
+LOCAL_HEARTBEAT_SECONDS = 15
 
 # Network
 REQUEST_TIMEOUT_SECONDS = 7.0
@@ -515,10 +520,13 @@ def fetch_financecalendar(start_date, end_date):
     # environment of the machine/process running this monitor.
     api_key = os.environ.get("FC_API_KEY", "").strip()
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if api_key:
-        headers["X-API-Key"] = api_key
-    else:
-        log("FINANCECALENDAR API key missing -> set environment variable FC_API_KEY; request may return HTTP 401", Fore.YELLOW)
+    if not api_key:
+        # Do not treat an unauthenticated/empty response as a successful feed.
+        # A provider is listed in "Feed ready" only when it was actually usable.
+        raise RuntimeError(
+            "FinanceCalendar API key is missing. Set FC_API_KEY in the monitor process environment."
+        )
+    headers["X-API-Key"] = api_key
 
     r = requests.get(FINANCECALENDAR_URL, params=params,
                      headers=headers,
@@ -782,7 +790,7 @@ def _event_diagnostics(events, now):
     return rows
 
 
-def write_status(events, provider, provider_chain, provider_errors=None):
+def write_status(events, provider, provider_chain, provider_errors=None, record_history=True, log_clock=True):
     now = utc_now()
     events = dedupe_events(events)
     active = False
@@ -825,34 +833,71 @@ def write_status(events, provider, provider_chain, provider_errors=None):
         "diagnostic_events": diagnostic_events,
     }
 
-    tmp = STATUS_FILE + ".tmp"
-    os.makedirs(os.path.dirname(STATUS_FILE) or ".", exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(status, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, STATUS_FILE)
-
-    # Append-only diagnostics: preserve each monitor cycle for cross-server comparison.
-    history_record = {
-        "recorded_at_utc": now.isoformat(),
-        "provider": provider,
-        "provider_chain": provider_chain,
-        "high_impact": active,
-        "diagnostic_clock": status["diagnostic_clock"],
-        "diagnostic_events": diagnostic_events,
-        "provider_errors": provider_errors or [],
-    }
+    # Each write gets its own temporary file. This avoids collisions if another
+    # writer is accidentally started, while keeping the final replacement atomic.
+    status_dir = os.path.dirname(STATUS_FILE) or "."
+    os.makedirs(status_dir, exist_ok=True)
+    tmp = None
     try:
-        with open(HISTORY_FILE, "a", encoding="utf-8") as history:
-            history.write(json.dumps(history_record, ensure_ascii=False) + "\n")
-    except Exception as exc:
-        log(f"DIAGNOSTIC HISTORY WRITE FAILED -> {type(exc).__name__}: {exc}", Fore.YELLOW)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=status_dir,
+            prefix=".news_status_", suffix=".tmp", delete=False
+        ) as f:
+            tmp = f.name
+            json.dump(status, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
 
-    log(
-        f"CLOCK CHECK | UTC {now.strftime('%H:%M:%S')} | HOST {host_local.strftime('%H:%M:%S %z')} "
-        f"| MT5/Moscow {now.astimezone(BROKER_TZ).strftime('%H:%M:%S')} "
-        f"| events {len(events)} | currently blocked {len(active_events)}",
-        Fore.CYAN,
-    )
+        # On Windows, a reader can briefly hold the destination file while
+        # os.replace is attempted. Retry transient sharing/access errors.
+        replace_delays = (0.05, 0.10, 0.20, 0.40, 0.80, 1.00)
+        for attempt, delay in enumerate((*replace_delays, None), start=1):
+            try:
+                os.replace(tmp, STATUS_FILE)
+                tmp = None
+                break
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
+            except OSError as exc:
+                # Windows sharing violation / access denied. Other OS errors
+                # are not assumed transient and are raised immediately.
+                winerror = getattr(exc, "winerror", None)
+                if winerror not in (5, 32, 33) or delay is None:
+                    raise
+                time.sleep(delay)
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    if record_history:
+        # Keep provider-cycle diagnostics only; heartbeat writes must not flood history.
+        history_record = {
+            "recorded_at_utc": now.isoformat(),
+            "provider": provider,
+            "provider_chain": provider_chain,
+            "high_impact": active,
+            "diagnostic_clock": status["diagnostic_clock"],
+            "diagnostic_events": diagnostic_events,
+            "provider_errors": provider_errors or [],
+        }
+        try:
+            with open(HISTORY_FILE, "a", encoding="utf-8") as history:
+                history.write(json.dumps(history_record, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            log(f"DIAGNOSTIC HISTORY WRITE FAILED -> {type(exc).__name__}: {exc}", Fore.YELLOW)
+
+    if log_clock:
+        log(
+            f"CLOCK CHECK | UTC {now.strftime('%H:%M:%S')} | HOST {host_local.strftime('%H:%M:%S %z')} "
+            f"| MT5/Moscow {now.astimezone(BROKER_TZ).strftime('%H:%M:%S')} "
+            f"| events {len(events)} | currently blocked {len(active_events)}",
+            Fore.CYAN,
+        )
     return status
 
 
@@ -927,6 +972,12 @@ def main():
     last_events = []
     last_provider = "none"
     last_success_time = None
+    last_provider_chain = []
+    last_provider_errors = []
+    last_active_state = None
+    last_heartbeat_write_error = None
+
+    log(f"Local status heartbeat: every {LOCAL_HEARTBEAT_SECONDS}s (no provider/network calls)", Fore.CYAN)
 
     while True:
         now = utc_now()
@@ -961,8 +1012,16 @@ def main():
             # The status provider now describes the complete merged chain.
             last_provider = "+".join(name for name, _ in successful_provider_events)
             last_success_time = utc_now()
-            write_status(events, last_provider, provider_chain, provider_errors)
-            log(f"NEWS CALENDAR UPDATED | {len(events)} unique event(s) from {len(successful_provider_events)} provider(s)", Fore.GREEN)
+            last_provider_chain = list(provider_chain)
+            last_provider_errors = list(provider_errors)
+            try:
+                status_obj = write_status(events, last_provider, last_provider_chain, last_provider_errors)
+                last_active_state = status_obj["high_impact"]
+                last_heartbeat_write_error = None
+                log(f"NEWS CALENDAR UPDATED | {len(events)} unique event(s) from {len(successful_provider_events)} provider(s)", Fore.GREEN)
+            except Exception as e:
+                last_heartbeat_write_error = f"{type(e).__name__}: {e}"
+                log(f"STATUS WRITE FAILED -> {last_heartbeat_write_error}; will retry on local heartbeat", Fore.RED)
             if events:
                 log("DATE         TIME   CCY  EVENT", Fore.CYAN)
                 log("-" * 58, Fore.CYAN)
@@ -985,19 +1044,59 @@ def main():
             log("ALL PROVIDERS FAILED -> retaining last VALID calendar", Fore.RED)
             if provider_errors:
                 log("Reason: " + "; ".join(provider_errors), Fore.RED)
-            if last_events:
-                try:
-                    write_status(last_events, last_provider, provider_chain, provider_errors)
-                except Exception as e:
-                    log(f"STATUS WRITE FAILED -> {type(e).__name__}: {e}", Fore.RED)
-            else:
-                try:
-                    write_status([], "none", provider_chain, provider_errors)
-                except Exception as e:
-                    log(f"STATUS WRITE FAILED -> {type(e).__name__}: {e}", Fore.RED)
+            # Keep the last valid calendar and the diagnostics from this provider attempt.
+            last_provider_chain = list(provider_chain)
+            last_provider_errors = list(provider_errors)
+            try:
+                status_obj = write_status(
+                    last_events if last_events else [],
+                    last_provider if last_events else "none",
+                    last_provider_chain,
+                    last_provider_errors,
+                )
+                last_active_state = status_obj["high_impact"]
+                last_heartbeat_write_error = None
+            except Exception as e:
+                last_heartbeat_write_error = f"{type(e).__name__}: {e}"
+                log(f"STATUS WRITE FAILED -> {last_heartbeat_write_error}; will retry on local heartbeat", Fore.RED)
 
+        # Wait for the next provider poll, but independently recalculate and write
+        # the current protection-window state every 15 seconds using cached events.
         interval = select_refresh_interval(last_events)
-        time.sleep(interval)
+        elapsed_wait = 0.0
+        while elapsed_wait < interval:
+            sleep_step = min(LOCAL_HEARTBEAT_SECONDS, interval - elapsed_wait)
+            time.sleep(sleep_step)
+            elapsed_wait += sleep_step
+
+            try:
+                status_obj = write_status(
+                    last_events if last_events else [],
+                    last_provider if last_events else "none",
+                    last_provider_chain,
+                    last_provider_errors,
+                    record_history=False,
+                    log_clock=False,
+                )
+                current_active = status_obj["high_impact"]
+                if last_heartbeat_write_error is not None:
+                    log("STATUS WRITE RECOVERED | JSON file updated successfully", Fore.GREEN)
+                    last_heartbeat_write_error = None
+                if current_active != last_active_state:
+                    if current_active:
+                        active_names = ", ".join(e.get("name", "Unknown event") for e in status_obj.get("active_events", []))
+                        log(f"HIGH-IMPACT WINDOW ACTIVE | {active_names or 'News event'} | JSON updated", Fore.RED)
+                    else:
+                        log("HIGH-IMPACT WINDOW ENDED | Trading re-enabled | JSON updated", Fore.GREEN)
+                    last_active_state = current_active
+            except Exception as e:
+                error_text = f"{type(e).__name__}: {e}"
+                if error_text != last_heartbeat_write_error:
+                    log(f"STATUS WRITE FAILED -> {error_text}; retrying in {LOCAL_HEARTBEAT_SECONDS}s", Fore.RED)
+                last_heartbeat_write_error = error_text
+
+            # Re-evaluate the interval as time advances; no API calls are made here.
+            interval = select_refresh_interval(last_events)
 
 
 if __name__ == "__main__":
