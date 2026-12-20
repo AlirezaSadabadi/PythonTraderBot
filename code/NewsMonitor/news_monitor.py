@@ -6,18 +6,19 @@ __author__ = "Alireza Sadabadi"
 __copyright__ = "Copyright (c) 2026 Alireza Sadabadi. All rights reserved."
 __credits__ = ["Alireza Sadabadi"]
 __license__ = "Apache"
-__version__ = "1.5.2-ATOMIC-RETRY"
+__version__ = "1.5.7-BLS-NEW-YORK-TIMEZONE-FIX"
 __maintainer__ = "Alireza Sadabadi"
 __email__ = "alirezasadabady@gmail.com"
-__status__ = "Test"
+__status__ = "Test - v1.5.7 UTC internal calculations and broker-chart display logs - US Holidays"
 __doc__ = "you can see the tutorials in https://youtube.com/@alirezasadabadi?si=d8o7LK_Ai1Hf68is"
 
 import json
 import os
 import time
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 import requests
 from colorama import Fore, Style, init as colorama_init
 
@@ -26,12 +27,17 @@ colorama_init(autoreset=True)
 # ============================================================
 # SETTINGS
 # ============================================================
-BROKER_TIMEZONE = "Europe/Moscow (UTC+2)"
-# MT5/trading bot chart time: Moscow time, UTC+2. Moscow no longer observes DST.
-BROKER_TZ = timezone(timedelta(hours=2), name="MSK")
+BROKER_TIMEZONE = "Europe/Helsinki"
+# Alpari broker/chart display timezone. ZoneInfo handles EET/EEST DST changes.
+BROKER_TZ = ZoneInfo(BROKER_TIMEZONE)
+# Retained only as an optional reference in diagnostics; never used for calculations.
+MOSCOW_TZ = timezone(timedelta(hours=3), name="MSK")
 # PersianFX returns naive event date/time in Iran local time (IRST, UTC+3:30).
 # Iran has no seasonal DST changes since 2022; use this fixed offset for calendar times.
 PERSIANFX_TZ = timezone(timedelta(hours=3, minutes=30), name="IRST")
+# BLS ICS floating/local release times are published in U.S. Eastern time.
+# ZoneInfo applies EST/EDT automatically according to each event date.
+BLS_TZ = ZoneInfo("America/New_York")
 STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "news_status.json")
 HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "news_monitor_history.jsonl")
 
@@ -59,7 +65,7 @@ LOCAL_HEARTBEAT_SECONDS = 15
 
 # Network
 REQUEST_TIMEOUT_SECONDS = 7.0
-USER_AGENT = "NewsMonitor/1.5-CLEAN-LOGS"
+USER_AGENT = "NewsMonitor/1.7-CLEAN-LOGS"
 
 # Do not hammer a provider after repeated failures.
 PROVIDER_COOLDOWN_SECONDS = 60
@@ -127,12 +133,280 @@ US_EVENT_KEYWORDS = {
     "new home sales", "beige book",
 }
 
+
+
+# ============================================================
+# US MARKET HOLIDAY CALENDAR (separate from news_status.json)
+# ============================================================
+
+HOLIDAY_TIMEZONE = "UTC"
+HOLIDAY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "us_market_holidays.json")
+HOLIDAY_CALENDAR_VERSION = 2
+EARLY_CLOSE_CUTOFF_UTC = "16:00"
+_last_holiday_check_month = None
+
+
+def _month_start(value):
+    return value.replace(day=1)
+
+
+def _add_months(value, months):
+    month_index = value.year * 12 + (value.month - 1) + months
+    year, month_zero = divmod(month_index, 12)
+    return datetime(year, month_zero + 1, 1).date()
+
+
+def _nth_weekday(year, month, weekday, n):
+    first = datetime(year, month, 1).date()
+    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+
+
+def _last_weekday(year, month, weekday):
+    next_month = _add_months(datetime(year, month, 1).date(), 1)
+    last = next_month - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _observed_nyse_date(day):
+    # NYSE observes Saturday holidays on Friday and Sunday holidays on Monday.
+    if day.weekday() == 5:
+        return day - timedelta(days=1)
+    if day.weekday() == 6:
+        return day + timedelta(days=1)
+    return day
+
+
+def _easter_sunday(year):
+    """Gregorian Easter date (Meeus/Jones/Butcher algorithm)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return datetime(year, month, day).date()
+
+
+def _federal_holidays(year):
+    """Actual Federal Reserve holiday dates (not NYSE observed dates)."""
+    return {
+        date(year, 1, 1): "New Year's Day",
+        _nth_weekday(year, 1, 0, 3): "Martin Luther King Jr. Day",
+        _nth_weekday(year, 2, 0, 3): "Washington's Birthday (Presidents Day)",
+        _last_weekday(year, 5, 0): "Memorial Day",
+        date(year, 6, 19): "Juneteenth National Independence Day",
+        date(year, 7, 4): "Independence Day",
+        _nth_weekday(year, 9, 0, 1): "Labor Day",
+        _nth_weekday(year, 10, 0, 2): "Columbus Day",
+        date(year, 11, 11): "Veterans Day",
+        _nth_weekday(year, 11, 3, 4): "Thanksgiving Day",
+        date(year, 12, 25): "Christmas Day",
+    }
+
+
+def _utc_today(now_utc=None):
+    """Return the current UTC date; all calendar timestamps use UTC."""
+    now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
+    return now_utc.date()
+
+
+def _build_holiday_calendar(now=None):
+    """Build only the current and following calendar months; no network calls."""
+    utc_today = _utc_today(now.astimezone(timezone.utc)) if now else _utc_today()
+    coverage_start = _month_start(utc_today)
+    coverage_end = _add_months(coverage_start, 2) - timedelta(days=1)
+
+    entries = {}
+
+    def add(day, category, name, action, source, **extra):
+        if not (coverage_start <= day <= coverage_end):
+            return
+        row = entries.setdefault(day.isoformat(), {
+            "date": day.isoformat(),
+            "weekday": day.strftime("%A"),
+            "name": name,
+            "action": action,
+            "categories": [],
+            "sources": [],
+        })
+        if category not in row["categories"]:
+            row["categories"].append(category)
+        if source not in row["sources"]:
+            row["sources"].append(source)
+        # Priority: full-day block > early close > monitor-only.
+        action_priority = {"MONITOR_ONLY": 1, "EARLY_CLOSE": 2, "BLOCK_FULL_DAY": 3}
+        if action_priority.get(action, 0) > action_priority.get(row.get("action"), 0):
+            row["action"] = action
+        if name and name not in row["name"].split(" / "):
+            row["name"] = f"{row['name']} / {name}"
+        row.update(extra)
+
+    for year in range(coverage_start.year, coverage_end.year + 1):
+        for holiday, name in _federal_holidays(year).items():
+            # Federal Reserve Banks remain open on the preceding Friday when
+            # a holiday falls on Saturday; Sunday holidays are observed Monday.
+            fed_closure = holiday + timedelta(days=1) if holiday.weekday() == 6 else holiday
+            add(fed_closure, "FEDERAL_RESERVE", name, "BLOCK_FULL_DAY", "Federal Reserve")
+
+            # NYSE remains open on Columbus Day and Veterans Day even though
+            # Federal Reserve banks are closed on those dates.
+            if name not in {"Columbus Day", "Veterans Day"}:
+                nyse_closure = _observed_nyse_date(holiday)
+                add(nyse_closure, "NYSE_CLOSED", name, "BLOCK_FULL_DAY", "NYSE")
+
+        good_friday = _easter_sunday(year) - timedelta(days=2)
+        add(good_friday, "NYSE_CLOSED", "Good Friday", "BLOCK_FULL_DAY", "NYSE")
+
+        # Third-Friday standard monthly equity/options expiration.
+        for month in range(1, 13):
+            opex = _nth_weekday(year, month, 4, 3)
+            # If the standard date is a full NYSE holiday, move to the prior
+            # business day. (This is a fallback rule; standard dates are usually Fridays.)
+            while opex.weekday() >= 5 or opex in {
+                _observed_nyse_date(d) for d in _federal_holidays(year)
+            } or opex == good_friday:
+                opex -= timedelta(days=1)
+            add(opex, "OPTIONS_EXPIRATION", "Monthly Options Expiration (OPEX)",
+                "BLOCK_FULL_DAY", "Third-Friday rule")
+
+        # Early-close sessions remain tradable until the fixed UTC cutoff.
+        # This deliberately avoids New York DST conversions in the trading logic.
+        independence_observed = _observed_nyse_date(date(year, 7, 4))
+        independence_early_close = independence_observed - timedelta(days=1)
+        while independence_early_close.weekday() >= 5:
+            independence_early_close -= timedelta(days=1)
+
+        early_closes = [
+            (_last_weekday(year, 5, 0) - timedelta(days=3), "Memorial Day eve"),
+            (independence_early_close, "Independence Day eve"),
+            (_nth_weekday(year, 11, 3, 4) + timedelta(days=1), "Black Friday (Day after Thanksgiving)"),
+            (date(year, 12, 24), "Christmas Eve"),
+            (date(year, 12, 31), "New Year's Eve"),
+        ]
+        for day, name in early_closes:
+            # Full NYSE closures are retained as BLOCK_FULL_DAY.
+            if day.weekday() < 5:
+                add(day, "SIFMA_EARLY_CLOSE", name, "EARLY_CLOSE", "SIFMA",
+                    cutoff_time_utc=EARLY_CLOSE_CUTOFF_UTC)
+
+        # UK Boxing Day substitute is informational only for this US calendar.
+        boxing_day = date(year, 12, 26)
+        if boxing_day.weekday() == 5:
+            boxing_observed = boxing_day + timedelta(days=2)
+        elif boxing_day.weekday() == 6:
+            boxing_observed = boxing_day + timedelta(days=2)
+        else:
+            boxing_observed = boxing_day
+        add(boxing_observed, "UK_BANK_HOLIDAY", "Boxing Day (UK substitute)",
+            "MONITOR_ONLY", "UK bank holiday calendar")
+
+    dates = sorted(entries.values(), key=lambda item: item["date"])
+    return {
+        "calendar_version": HOLIDAY_CALENDAR_VERSION,
+        "generated_at_utc": utc_now().isoformat(),
+        "timezone": HOLIDAY_TIMEZONE,
+        "coverage_start": coverage_start.isoformat(),
+        "coverage_end": coverage_end.isoformat(),
+        "policy": {
+            "block_full_day": "Federal Reserve holidays, NYSE full closures, and monthly OPEX",
+            "early_close": f"SIFMA early-close dates, tradable until {EARLY_CLOSE_CUTOFF_UTC} UTC",
+            "monitor_only": "UK bank holidays and informational dates without a trading restriction",
+            "open_positions": "Not handled by this calendar; only new entries/pending orders are intended to be filtered by SP2L",
+        },
+        "dates": dates,
+    }
+
+
+def _holiday_file_has_coverage(current_month):
+    try:
+        with open(HOLIDAY_FILE, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+        expected_start = current_month.isoformat()
+        expected_end = (_add_months(current_month, 2) - timedelta(days=1)).isoformat()
+        return (
+            isinstance(existing, dict)
+            and existing.get("calendar_version") == HOLIDAY_CALENDAR_VERSION
+            and existing.get("timezone") == HOLIDAY_TIMEZONE
+            and existing.get("coverage_start") == expected_start
+            and existing.get("coverage_end") == expected_end
+            and isinstance(existing.get("dates"), list)
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _atomic_write_holiday_calendar(calendar_data):
+    target_dir = os.path.dirname(HOLIDAY_FILE) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target_dir,
+            prefix=".us_market_holidays_", suffix=".tmp", delete=False
+        ) as f:
+            tmp = f.name
+            json.dump(calendar_data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+
+        replace_delays = (0.05, 0.10, 0.20, 0.40, 0.80, 1.00)
+        for attempt, delay in enumerate((*replace_delays, None), start=1):
+            try:
+                os.replace(tmp, HOLIDAY_FILE)
+                tmp = None
+                break
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or delay is None:
+                    raise
+                time.sleep(delay)
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def ensure_holiday_calendar():
+    """Check once at startup/month change; silently keep a valid covered file."""
+    current_month = _month_start(_utc_today())
+    if _holiday_file_has_coverage(current_month):
+        return "current"
+
+    existed = os.path.exists(HOLIDAY_FILE)
+    try:
+        calendar_data = _build_holiday_calendar()
+        if not isinstance(calendar_data.get("dates"), list):
+            raise ValueError("invalid calendar dates")
+        _atomic_write_holiday_calendar(calendar_data)
+        start = calendar_data["coverage_start"]
+        end = calendar_data["coverage_end"]
+        action = "UPDATED" if existed else "CREATED"
+        log(f"HOLIDAY CALENDAR {action} | {start} to {end} | {len(calendar_data['dates'])} date(s)",
+            Fore.GREEN)
+        return action.lower()
+    except Exception as exc:
+        log(f"HOLIDAY CALENDAR FAILED | {type(exc).__name__}: {str(exc)[:140]}",
+            Fore.YELLOW)
+        return "failed"
+
+
 # ============================================================
 # LOGGING
 # ============================================================
 
 def now_local_str():
-    return datetime.now(BROKER_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    # Console timestamps are shown in the broker/chart timezone; stored data stays UTC.
+    return utc_now().astimezone(BROKER_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def log(message, color=None):
@@ -652,6 +926,53 @@ def fetch_xoomar(start_date, end_date):
 # PROVIDER 3: US OFFICIAL (BLS + BEA + FED)
 # ============================================================
 
+def _parse_bls_ics_dtstart(property_line):
+    """Parse an ICS DTSTART while respecting UTC and TZID parameters.
+
+    BLS floating DTSTART values are Eastern Time (America/New_York), not UTC.
+    An explicit TZID always takes precedence; a trailing Z means UTC.
+    """
+    prop, separator, value = str(property_line).partition(":")
+    if not separator:
+        raise ValueError("BLS DTSTART is missing ':' separator")
+
+    params = {}
+    for item in prop.split(";")[1:]:
+        if "=" in item:
+            key, val = item.split("=", 1)
+            params[key.strip().upper()] = val.strip().strip('"')
+
+    value = value.strip()
+    if value.endswith("Z"):
+        parsed = None
+        for fmt in ("%Y%m%dT%H%M%SZ", "%Y%m%dT%H%MZ"):
+            try:
+                parsed = datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            raise ValueError(f"Unsupported UTC BLS DTSTART: {value}")
+        return parsed
+
+    tzid = params.get("TZID")
+    event_tz = ZoneInfo(tzid) if tzid else BLS_TZ
+    if "T" in value:
+        parsed = None
+        for fmt in ("%Y%m%dT%H%M%S", "%Y%m%dT%H%M"):
+            try:
+                parsed = datetime.strptime(value, fmt)
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            raise ValueError(f"Unsupported local BLS DTSTART: {value}")
+    else:
+        parsed = datetime.strptime(value, "%Y%m%d")
+
+    return parsed.replace(tzinfo=event_tz)
+
+
 def fetch_usofficial():
     # BLS is currently the strongest machine-readable official source in this group.
     # The implementation deliberately treats 403 as a provider failure so the next
@@ -672,22 +993,22 @@ def fetch_usofficial():
             if line == "BEGIN:VEVENT":
                 current = {}
             elif line.startswith("DTSTART"):
-                current["time"] = line.split(":", 1)[-1]
+                # Keep the complete property so TZID=... is not discarded.
+                current["dtstart_line"] = line
             elif line.startswith("SUMMARY"):
                 current["name"] = line.split(":", 1)[-1].strip()
             elif line == "END:VEVENT":
-                if current.get("time") and current.get("name"):
-                    dt_text = current["time"]
+                if current.get("dtstart_line") and current.get("name"):
                     try:
-                        if dt_text.endswith("Z"):
-                            dt = datetime.strptime(dt_text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-                        elif "T" in dt_text:
-                            dt = datetime.strptime(dt_text, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
-                        else:
-                            dt = datetime.strptime(dt_text, "%Y%m%d").replace(tzinfo=timezone.utc)
+                        dt = _parse_bls_ics_dtstart(current["dtstart_line"])
+                        current["_time_diagnostic"] = {
+                            "raw_dtstart": current["dtstart_line"],
+                            "assumed_timezone": "UTC (explicit Z)" if dt.tzinfo == timezone.utc else str(dt.tzinfo),
+                            "normalized_time_utc": dt.astimezone(timezone.utc).isoformat(),
+                        }
                         events.append(make_event(dt, current["name"], "high", "USOfficial-BLS", "USD", current))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log(f"BLS event time parse failed -> DTSTART={current.get('dtstart_line')!r}, error={type(exc).__name__}: {exc}", Fore.YELLOW)
                 current = {}
     except Exception as e:
         errors.append(f"BLS: {type(e).__name__}: {e}")
@@ -782,7 +1103,8 @@ def _event_diagnostics(events, now):
             "provider_records": merge.get("provider_records", []),
             "persianfx_time_diagnostic": time_diag or None,
             "event_time_utc": dt.isoformat(),
-            "event_time_moscow": dt.astimezone(BROKER_TZ).isoformat(),
+            "event_time_broker": dt.astimezone(BROKER_TZ).isoformat(),
+            "event_time_moscow": dt.astimezone(MOSCOW_TZ).isoformat(),
             "block_start_utc": start.isoformat(),
             "block_end_utc": end.isoformat(),
             "active_now": start <= now <= end,
@@ -808,16 +1130,38 @@ def write_status(events, provider, provider_chain, provider_errors=None, record_
 
     diagnostic_events = _event_diagnostics(events, now)
     host_local = datetime.now().astimezone()
+    # Expose the currently active event and its protection interval in broker
+    # chart time for SP2L's human-readable logs. UTC fields remain authoritative
+    # for all calculations and machine-to-machine comparisons.
+    active_event_display = None
+    if active_events:
+        active_event_display = min(
+            active_events,
+            key=lambda item: abs((parse_dt(item.get("time_utc")) - now).total_seconds())
+        )
+    active_event_dt = parse_dt(active_event_display.get("time_utc")) if active_event_display else None
+    active_block_start = (active_event_dt - timedelta(minutes=NEWS_BLOCK_BEFORE_MINUTES)) if active_event_dt else None
+    active_block_end = (active_event_dt + timedelta(minutes=NEWS_BLOCK_AFTER_MINUTES + NEWS_LATE_GRACE_MINUTES)) if active_event_dt else None
     status = {
         "relevant_currencies": sorted(RELEVANT_CURRENCIES),
         "high_impact": active,
         "checked_at": now.isoformat(),
-        "checked_at_moscow": now.astimezone(BROKER_TZ).isoformat(),
+        "checked_at_utc": now.isoformat(),
+        "checked_at_broker": now.astimezone(BROKER_TZ).isoformat(),
+        "checked_at_moscow": now.astimezone(MOSCOW_TZ).isoformat(),
         "updated_at": now.isoformat(),
         "provider": provider,
         "provider_chain": provider_chain,
         "events": events,
         "active_events": active_events,
+        "event": (active_event_display.get("name") if active_event_display else ""),
+        "currency": (active_event_display.get("currency") if active_event_display else ""),
+        "event_time_utc": (active_event_dt.isoformat() if active_event_dt else ""),
+        "event_time_broker": (active_event_dt.astimezone(BROKER_TZ).isoformat() if active_event_dt else ""),
+        "block_start_utc": (active_block_start.isoformat() if active_block_start else ""),
+        "block_end_utc": (active_block_end.isoformat() if active_block_end else ""),
+        "block_start_broker": (active_block_start.astimezone(BROKER_TZ).isoformat() if active_block_start else ""),
+        "block_end_broker": (active_block_end.astimezone(BROKER_TZ).isoformat() if active_block_end else ""),
         "block_before_minutes": NEWS_BLOCK_BEFORE_MINUTES,
         "block_after_minutes": NEWS_BLOCK_AFTER_MINUTES,
         "late_grace_minutes": NEWS_LATE_GRACE_MINUTES,
@@ -826,7 +1170,9 @@ def write_status(events, provider, provider_chain, provider_errors=None, record_
             "utc": now.isoformat(),
             "host_local": host_local.isoformat(),
             "host_utc_offset": str(host_local.utcoffset()),
-            "moscow": now.astimezone(BROKER_TZ).isoformat(),
+            "broker_timezone": BROKER_TIMEZONE,
+            "broker": now.astimezone(BROKER_TZ).isoformat(),
+            "moscow": now.astimezone(MOSCOW_TZ).isoformat(),
             "persianfx_timezone_assumption": "Asia/Tehran fixed UTC+03:30 for timezone-naive values",
             "history_file": HISTORY_FILE,
         },
@@ -893,8 +1239,7 @@ def write_status(events, provider, provider_chain, provider_errors=None, record_
 
     if log_clock:
         log(
-            f"CLOCK CHECK | UTC {now.strftime('%H:%M:%S')} | HOST {host_local.strftime('%H:%M:%S %z')} "
-            f"| MT5/Moscow {now.astimezone(BROKER_TZ).strftime('%H:%M:%S')} "
+            f"CLOCK CHECK | BROKER/CHART {now.astimezone(BROKER_TZ).strftime('%Y-%m-%d %H:%M:%S %Z')} "
             f"| events {len(events)} | currently blocked {len(active_events)}",
             Fore.CYAN,
         )
@@ -961,7 +1306,7 @@ def main():
     log(f"NEWS MONITOR v{__version__}", Fore.CYAN)
     log("=" * 58, Fore.CYAN)
     log("Providers : FinanceCalendar > XOOMAR > USOfficial > PersianFX")
-    log(f"Timezone  : Moscow / MT5 chart ({BROKER_TIMEZONE})")
+    log(f"Timezone  : Broker / MT5 chart ({BROKER_TIMEZONE})")
     log(f"Currencies: {', '.join(sorted(RELEVANT_CURRENCIES))} | US allowlist: {'ON' if not ALL_NEWS else 'OFF'}")
     log(f"Protection: {NEWS_BLOCK_BEFORE_MINUTES}m before / {NEWS_BLOCK_AFTER_MINUTES}m after + {NEWS_LATE_GRACE_MINUTES}m grace")
     log(f"Refresh   : 60m normal, faster near/inside news window")
@@ -976,6 +1321,7 @@ def main():
     last_provider_errors = []
     last_active_state = None
     last_heartbeat_write_error = None
+    holiday_check_month = None
 
     log(f"Local status heartbeat: every {LOCAL_HEARTBEAT_SECONDS}s (no provider/network calls)", Fore.CYAN)
 
@@ -1029,10 +1375,10 @@ def main():
                     dt = parse_dt(e["time_utc"])
                     if not dt:
                         continue
-                    local_dt = dt.astimezone(BROKER_TZ)
+                    broker_dt = dt.astimezone(BROKER_TZ)
                     merge_meta = (e.get("raw") or {}).get("_merge") or {}
                     sources = ",".join(merge_meta.get("sources") or [e.get("source", "")])
-                    log(f"{local_dt.strftime('%Y-%m-%d')}  {local_dt.strftime('%H:%M')}  {e.get('currency','-'):<4} {e['name']}  [{sources}]")
+                    log(f"{broker_dt.strftime('%Y-%m-%d')}  {broker_dt.strftime('%H:%M')}  {e.get('currency','-'):<4} {e['name']}  [{sources}]")
                 log("-" * 58, Fore.CYAN)
             else:
                 log("No relevant high-impact events found in the current calendar.", Fore.GREEN)
@@ -1059,6 +1405,13 @@ def main():
             except Exception as e:
                 last_heartbeat_write_error = f"{type(e).__name__}: {e}"
                 log(f"STATUS WRITE FAILED -> {last_heartbeat_write_error}; will retry on local heartbeat", Fore.RED)
+
+        # Holiday calendar is independent from news_status.json.
+        # Check once at startup and once when the UTC calendar month changes.
+        current_holiday_month = _month_start(_utc_today())
+        if holiday_check_month != current_holiday_month:
+            ensure_holiday_calendar()
+            holiday_check_month = current_holiday_month
 
         # Wait for the next provider poll, but independently recalculate and write
         # the current protection-window state every 15 seconds using cached events.
