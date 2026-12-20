@@ -3,10 +3,10 @@ __author__ = "Alireza Sadabadi"
 __copyright__ = "Copyright (c) 2026 Alireza Sadabadi. All rights reserved."
 __credits__ = ["Alireza Sadabadi"]
 __license__ = "Apache"
-__version__ = "13.0"
+__version__ = "14.0"
 __maintainer__ = "Alireza Sadabadi"
 __email__ = "alirezasadabady@gmail.com"
-__status__ = "Test - v13.0 Khakestar-SL-SesiionAsia"
+__status__ = "test-Tick-independent setup detection with fresh-quote execution gate and timing diagnostics"
 __doc__ = "you can see the tutorials in https://youtube.com/@alirezasadabadi?si=d8o7LK_Ai1Hf68is"
 
 import MetaTrader5 as mt5
@@ -17,16 +17,103 @@ from Meta import *
 from colorama import init as colorama_init
 from colorama import Fore
 from colorama import Style
-import socket
 import sys
 import pandas as pd
 import numpy as np
 import json
 import os
 import math
+import signal
+import tempfile
 from pathlib import Path
 
 colorama_init()
+
+# Updated immediately after the MT5 broker offset is detected at startup.
+BROKER_CHART_TZ = timezone.utc
+
+def _broker_chart_time_text(value, include_timezone=False):
+    """Format an MT5 candle/event timestamp in broker chart time for display only.
+
+    Meta.GetRates returns naive UTC timestamps. The detected current broker
+    offset is used only for display. This helper must never be used for trading logic.
+    """
+    if value is None:
+        return "UNKNOWN"
+    try:
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime()
+        if not isinstance(value, datetime):
+            value = pd.Timestamp(value).to_pydatetime()
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        value = value.astimezone(BROKER_CHART_TZ)
+        fmt = "%Y-%m-%d %H:%M:%S %Z" if include_timezone else "%Y-%m-%d %H:%M:%S"
+        return value.strftime(fmt)
+    except Exception:
+        return str(value)
+
+
+def _broker_chart_event_time_text(value):
+    """Convert an ISO UTC/broker event timestamp to broker chart display time."""
+    if not value:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return _broker_chart_time_text(parsed, include_timezone=True)
+    except Exception:
+        return str(value)
+
+
+def _news_activation_time_key(news_state):
+    """Return a title/source-independent key for one scheduled news time.
+
+    Different providers often publish the same economic release with different
+    titles or event IDs. SP2L treats entries with the same calendar date and
+    scheduled minute as one news event. Prefer UTC fields; broker-chart naive
+    values are interpreted in the broker chart timezone.
+    """
+    timestamp_fields = (
+        ("event_time_utc", timezone.utc),
+        ("event_time_broker", BROKER_CHART_TZ),
+        ("event_time", timezone.utc),
+        ("block_start_utc", timezone.utc),
+        ("block_start_broker", BROKER_CHART_TZ),
+        ("block_start", timezone.utc),
+    )
+    for field_name, naive_tz in timestamp_fields:
+        value = news_state.get(field_name)
+        if not value:
+            continue
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=naive_tz)
+            parsed_utc = parsed.astimezone(timezone.utc)
+            # Seconds are intentionally ignored: the scheduled minute is
+            # the identity used to merge duplicate provider records.
+            return parsed_utc.strftime("%Y-%m-%dT%H:%MZ")
+        except Exception:
+            continue
+    return "unknown-news-time"
+
+
+# Ctrl+C requests a graceful stop. The signal handler does not perform disk I/O;
+# the main loop completes its current cycle and saves the MONITOR_ONLY checkpoint.
+_shutdown_requested = False
+
+
+def _handle_sigint(signum, frame):
+    global _shutdown_requested
+    _shutdown_requested = True
+
+
+try:
+    signal.signal(signal.SIGINT, _handle_sigint)
+except (AttributeError, ValueError):
+    pass
 
 # ============================================================
 # MT5 INITIALIZE
@@ -62,29 +149,179 @@ def _clear_state_log(key):
 
 
 # ============================================================
-# INTERNET CHECK
+# MT5 CONNECTION / MARKET TICK HEALTH
 # ============================================================
 
-_internet_was_unavailable = False
+# MT5 health is polled independently from the 0.5-second strategy loop.
+MT5_HEALTH_CHECK_INTERVAL_SECONDS = 3.0
+MT5_MAX_TICK_AGE_SECONDS = 15.0
+
+_last_mt5_health_check = 0.0
+_mt5_health_check_generation = 0
+_connection_was_unavailable = False
+_mt5_connected = False
+_market_tick_healthy = False
+_mt5_tick_age = None
+_mt5_last_health_error = None
+
+# Avoid log flapping when a single fresh quote briefly appears between stale
+# health checks. Keep the warning active until two consecutive 3-second
+# health checks confirm that the feed has recovered.
+MT5_TICK_RECOVERY_CONFIRM_CHECKS = 2
+_mt5_tick_unhealthy_logged = False
+_mt5_tick_consecutive_healthy_checks = 0
+_mt5_tick_last_processed_generation = 0
+
+# Track tick timestamp progression independently of absolute clock offsets.
+# This allows automatic recovery after a market closure even if the cached
+# broker offset is stale or the feed timestamp convention changes on reconnect.
+_mt5_last_tick_time_msc = None
+_mt5_last_tick_observed_wall = None
 
 
-def internet(host="8.8.8.8", port=53, timeout=3):
-    """Connectivity probe with a compact, transition-only console indicator."""
-    global _internet_was_unavailable
+def check_mt5_health(symbol, force=False):
+    """Refresh terminal connection and live-tick health at a throttled interval.
+
+    Absolute tick age is validated using both UTC and broker-offset
+    interpretations. If neither interpretation is usable, timestamp
+    progression provides a timezone-independent recovery path: a newly
+    advancing tick is healthy, while an unchanged tick becomes stale after
+    MT5_MAX_TICK_AGE_SECONDS.
+    """
+    global _last_mt5_health_check, _mt5_health_check_generation
+    global _mt5_connected, _market_tick_healthy, _mt5_tick_age
+    global _mt5_last_health_error
+    global _mt5_last_tick_time_msc, _mt5_last_tick_observed_wall
+
+    now = time_module.time()
+    if not force and now - _last_mt5_health_check < MT5_HEALTH_CHECK_INTERVAL_SECONDS:
+        return _mt5_connected, _market_tick_healthy, _mt5_tick_age
+
+    _last_mt5_health_check = now
+    _mt5_health_check_generation += 1
+    _mt5_connected = False
+    _market_tick_healthy = False
+    _mt5_tick_age = None
+    _mt5_last_health_error = None
+
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect((host, port))
-        if _internet_was_unavailable:
-            # Close the indicator line without adding another status message.
-            print()
-            _internet_was_unavailable = False
-        return True
-    except socket.error:
-        if not _internet_was_unavailable:
-            print("@", end="", flush=True)
-            _internet_was_unavailable = True
-        return False
+        terminal = mt5.terminal_info()
+        if terminal is None:
+            _mt5_last_health_error = f"terminal_info=None | last_error={mt5.last_error()}"
+            return _mt5_connected, _market_tick_healthy, _mt5_tick_age
+
+        _mt5_connected = bool(getattr(terminal, "connected", False))
+        if not _mt5_connected:
+            _mt5_last_health_error = "MT5 terminal is not connected"
+            return _mt5_connected, _market_tick_healthy, _mt5_tick_age
+
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            _mt5_last_health_error = f"symbol_info_tick=None | last_error={mt5.last_error()}"
+            return _mt5_connected, _market_tick_healthy, _mt5_tick_age
+
+        bid = float(getattr(tick, "bid", 0.0) or 0.0)
+        ask = float(getattr(tick, "ask", 0.0) or 0.0)
+        tick_time_msc = int(getattr(tick, "time_msc", 0) or 0)
+        if bid <= 0 or ask <= 0 or ask < bid or tick_time_msc <= 0:
+            _mt5_last_health_error = "Tick has invalid Bid/Ask/time_msc"
+            return _mt5_connected, _market_tick_healthy, _mt5_tick_age
+
+        # Broker offset detection is useful for chart-time display, but its
+        # availability must not permanently gate tick recovery.
+        if not Meta.IsBrokerOffsetDetected():
+            if Meta.InitializeBrokerTimeOffset(symbol, max_tick_age_seconds=MT5_MAX_TICK_AGE_SECONDS):
+                global BROKER_CHART_TZ
+                BROKER_CHART_TZ = Meta.GetBrokerTimezone()
+
+        absolute_age, age_basis = Meta.GetFreshTickAgeSeconds(
+            tick_time_msc, max_age_seconds=MT5_MAX_TICK_AGE_SECONDS, now_epoch=now
+        )
+
+        # A timestamp advance proves that the feed resumed, even when the
+        # broker/UTC offset estimate is temporarily unavailable or stale.
+        if _mt5_last_tick_time_msc is None:
+            _mt5_last_tick_time_msc = tick_time_msc
+            _mt5_last_tick_observed_wall = now
+            if absolute_age is not None:
+                _mt5_tick_age = absolute_age
+                _market_tick_healthy = True
+                _mt5_last_health_error = None
+            else:
+                _mt5_tick_age = None
+                _mt5_last_health_error = (
+                    f"{age_basis}; waiting for tick timestamp to advance after startup"
+                )
+        elif tick_time_msc > _mt5_last_tick_time_msc:
+            previous_tick_time = _mt5_last_tick_time_msc
+            previous_observed_wall = _mt5_last_tick_observed_wall or now
+            wall_elapsed = max(0.0, now - previous_observed_wall)
+            tick_advance = (tick_time_msc - previous_tick_time) / 1000.0
+            # Reject implausible timestamp jumps (e.g. stale cached data or
+            # clock reset); ordinary market ticks may advance faster/slower
+            # than wall time, so allow a generous bounded ratio.
+            # A first quote after a scheduled market closure can legitimately
+            # jump by roughly an hour (or more) from the last pre-close tick.
+            max_reasonable_advance = max(86400.0, wall_elapsed * 20.0 + 30.0)
+            if 0.0 < tick_advance <= max_reasonable_advance:
+                _mt5_last_tick_time_msc = tick_time_msc
+                _mt5_last_tick_observed_wall = now
+                _mt5_tick_age = 0.0
+                _market_tick_healthy = True
+                _mt5_last_health_error = None
+            else:
+                _mt5_last_health_error = (
+                    f"Implausible tick timestamp advance={tick_advance:.3f}s "
+                    f"over wall_elapsed={wall_elapsed:.3f}s"
+                )
+                _mt5_tick_age = absolute_age
+                _market_tick_healthy = absolute_age is not None
+                if not _market_tick_healthy:
+                    # Rebase after a clock discontinuity; the next advancing
+                    # tick can recover the feed without restarting the EA.
+                    _mt5_last_tick_time_msc = tick_time_msc
+                    _mt5_last_tick_observed_wall = now
+        elif tick_time_msc < _mt5_last_tick_time_msc:
+            # Broker/server clock reset or feed timestamp discontinuity.
+            # Rebase immediately; the next advancing quote can recover health.
+            _mt5_last_tick_time_msc = tick_time_msc
+            _mt5_last_tick_observed_wall = now
+            if absolute_age is not None:
+                _mt5_tick_age = absolute_age
+                _market_tick_healthy = True
+                _mt5_last_health_error = None
+            else:
+                _mt5_tick_age = None
+                _market_tick_healthy = False
+                _mt5_last_health_error = (
+                    f"Tick timestamp moved backwards; baseline reset ({age_basis})"
+                )
+        else:
+            progress_age = (
+                max(0.0, now - _mt5_last_tick_observed_wall)
+                if _mt5_last_tick_observed_wall is not None else None
+            )
+            if absolute_age is not None:
+                _mt5_tick_age = absolute_age
+                _market_tick_healthy = True
+                _mt5_last_health_error = None
+            elif progress_age is not None and progress_age <= MT5_MAX_TICK_AGE_SECONDS:
+                _mt5_tick_age = progress_age
+                _market_tick_healthy = True
+                _mt5_last_health_error = None
+            else:
+                _mt5_tick_age = progress_age if progress_age is not None else None
+                _market_tick_healthy = False
+                _mt5_last_health_error = (
+                    f"{age_basis}; no tick timestamp advance for "
+                    f"{progress_age:.1f}s" if progress_age is not None else age_basis
+                )
+
+    except Exception as exc:
+        _mt5_last_health_error = f"{type(exc).__name__}: {exc}"
+
+    return _mt5_connected, _market_tick_healthy, _mt5_tick_age
+
 
 
 # ============================================================
@@ -139,15 +376,21 @@ TP_R = 1.0
 # True  -> preserve the original fixed LOT behavior.
 # False -> calculate lots so the initial SL represents a chosen percentage
 #          of current account equity (not simply a percentage of notional).
-USE_FIXED_LOT = False
+USE_FIXED_LOT = True
 RISK_PERCENT_PER_TRADE = 0.5
 
 # Optional anti-martingale progression: after each consecutive TP exit,
 # increase risk by this many percentage points. Any SL exit resets the
 # consecutive-TP count naturally because it is read from MT5 deal history.
-INCREASE_RISK_AFTER_TP = True
+INCREASE_RISK_AFTER_TP = False
 RISK_PERCENT_STEP_AFTER_TP = 0.5
-MAX_RISK_PERCENT = 3.0
+MAX_RISK_PERCENT = 2.0
+
+# When True, after a consecutive-TP streak has reached MAX_RISK_PERCENT,
+# the next trade starts a new risk cycle from RISK_PERCENT_PER_TRADE.
+# Example (base=0.5%, step=0.5%, max=3.0%): trades 1..6 use
+# 0.5%, 1.0%, 1.5%, 2.0%, 2.5%, 3.0%; trade 7 returns to 0.5%.
+RESET_RISK_AFTER_MAX_REACHED = True
 
 # ------------------------------------------------------------
 # Second entry
@@ -229,8 +472,12 @@ WEEKDAY_NO_TRADE_TIME = {
     "Saturday":  None,
     "Sunday":    None,
 }
+# Meta.GetRates converts MT5 Unix timestamps with pd.to_datetime(unit="s"),
+# which produces naive UTC timestamps. Treat every naive rate timestamp as UTC.
+MT5_RATE_TIMESTAMP_TIMEZONE = "UTC"
 NO_TRADE_TIMEZONE = "UTC"
-ALPARI_SERVER_TIMEZONE = "Europe/Helsinki"
+# Alpari's displayed server clock follows Helsinki DST; informational only.
+# Do NOT use it to reinterpret the UTC timestamps returned by MT5.
 
 # ------------------------------------------------------------
 # WEEKDAY FILTER
@@ -261,23 +508,22 @@ TRADE_DIRECTION = "BOTH"
 # ------------------------------------------------------------
 # When enabled, an open Entry-1 position is managed by elapsed candle count.
 # TP percentages mean the profit DISTANCE REMAINING from the ORIGINAL TP:
-#   Stage 1: leave 40% of original TP distance (move TP 60% toward entry).
-#   Stage 2: leave 25% of original TP distance (calculated from original TP,
+#   Stage 1: leave 50% of original TP distance.
+#   Stage 2: leave 20% of original TP distance (calculated from original TP,
 #            not compounded from the Stage-1 TP).
-# SL percentages mean how much of the ORIGINAL SL-to-entry distance to cover:
-#   Stage 1: move SL 50% of the way toward entry.
-#   Stage 2: move SL 100% of the way toward entry by default (break-even).
-# Stage 3: after the final threshold, the position is closed.
+# SL percentages mean how much of the ORIGINAL SL-to-entry distance to cover;
+# both configured stages currently leave the original SL unchanged (0%).
+# Stage 3: after 30 complete candles, the position is closed.
 # Thresholds use complete chart-candle intervals from the first confirmed
-# active-position observation. The feature is disabled by default.
+# active-position observation. The feature is enabled by default.
 # Based on Aref Sayadi Idea
 USE_TRADE_DURATION_MANAGEMENT = True
 DURATION_STAGE1_CANDLES = 10
 DURATION_STAGE1_TP_REMAINING_PCT = 50.0
-DURATION_STAGE1_SL_TO_ENTRY_PCT = 0.0
+DURATION_STAGE1_SL_TO_ENTRY_PCT = 25.0
 DURATION_STAGE2_CANDLES = 20
 DURATION_STAGE2_TP_REMAINING_PCT = 20.0
-DURATION_STAGE2_SL_TO_ENTRY_PCT = 0.0
+DURATION_STAGE2_SL_TO_ENTRY_PCT = 50.0
 DURATION_STAGE3_CANDLES = 30
 
 # ------------------------------------------------------------
@@ -286,6 +532,14 @@ DURATION_STAGE3_CANDLES = 30
 
 MAGIC = 8
 SECOND_ENTRY_MAGIC = 9
+
+# Diagnostic scan logging: one JSONL record per newly observed M1 candle.
+# This records both successful and unsuccessful setup scans, without changing
+# the strategy's entry decisions. One file is maintained per SP2L MAGIC.
+SP2L_DIAGNOSTICS_ENABLED = True
+SP2L_DIAGNOSTICS_FILE = str(
+    Path(__file__).with_name(f"sp2l_diagnostics_MAGIC_{MAGIC}.jsonl")
+)
 LOT = 0.01
 
 LOOP_SECONDS = 0.5
@@ -357,6 +611,9 @@ BLOCK_NEW_ENTRIES_ON_NEWS = True
 # parsed only when the file has actually changed.
 NEWS_CHECK_EVERY_LOOP = True
 NEWS_FILE_CHECK_INTERVAL_SECONDS = 60
+# After any read/validation failure, retry the JSON read quickly instead of
+# waiting for the normal 60-second polling interval.
+NEWS_READ_RETRY_INTERVAL_SECONDS = 2
 NEWS_STATUS_MAX_AGE_SECONDS = 4200
 # A refresh normally happens every 60 minutes. Allow a short grace period
 # so SP2L does not report a false outage while news_monitor is refreshing.
@@ -365,6 +622,34 @@ NEWS_UNAVAILABLE_LOG_INTERVAL_SECONDS = 30 * 60
 
 # Treat the two SP2L magics as this strategy's own positions.
 NEWS_CLOSE_MAGICS = [MAGIC, SECOND_ENTRY_MAGIC]
+
+# ------------------------------------------------------------
+# MONITOR_ONLY DAILY PERFORMANCE REPORTING
+# ------------------------------------------------------------
+# The holiday calendar is generated independently by news_monitor.
+# MONITOR_ONLY dates are measured here; execution restrictions are handled
+# separately by the US MARKET HOLIDAY EXECUTION FILTER below.
+USE_MONITOR_ONLY_REPORTING = True
+MONITOR_ONLY_CALENDAR_FILE = str(Path(__file__).with_name("us_market_holidays.json"))
+MONITOR_ONLY_REPORT_FILE = str(
+    Path(__file__).with_name(f"monitor_only_MAGIC_{int(MAGIC)}.json")
+)
+MONITOR_ONLY_DAILY_SAVE_UTC = "23:55"
+MONITOR_ONLY_HISTORY_MAGICS = [int(MAGIC), int(SECOND_ENTRY_MAGIC)]
+
+# ------------------------------------------------------------
+# US MARKET HOLIDAY EXECUTION FILTER
+# ------------------------------------------------------------
+USE_US_MARKET_HOLIDAY_FILTER = True
+US_MARKET_HOLIDAY_CALENDAR_FILE = str(Path(__file__).with_name("us_market_holidays.json"))
+US_MARKET_HOLIDAY_MAGICS = [int(MAGIC), int(SECOND_ENTRY_MAGIC)]
+US_MARKET_EARLY_CLOSE_DEFAULT_UTC = "16:00"
+# Calendar date keys are US/New-York strategy trading dates, not UTC dates.
+# The overnight Asian session before 03:00 New York belongs to the previous
+# New-York trading date. This keeps 00:00-06:00 UTC in the prior evening
+# session in both EST and EDT, without blocking Thursday-night Asia for Friday OPEX.
+US_MARKET_HOLIDAY_TIMEZONE = "America/New_York"
+US_MARKET_HOLIDAY_SESSION_ROLLOVER_NY = "03:00"
 
 # ============================================================
 # SYMBOL INFORMATION
@@ -433,8 +718,9 @@ for _day, _window in WEEKDAY_NO_TRADE_TIME.items():
     _parse_hhmm(_window[0])
     _parse_hhmm(_window[1])
 # Validate timezone names at startup so a typo cannot silently disable filtering.
+ZoneInfo(MT5_RATE_TIMESTAMP_TIMEZONE)
 ZoneInfo(NO_TRADE_TIMEZONE)
-ZoneInfo(ALPARI_SERVER_TIMEZONE)
+ZoneInfo(US_MARKET_HOLIDAY_TIMEZONE)
 if str(TRADE_DIRECTION).upper().strip() not in ("BOTH", "BUY", "SELL"):
     raise ValueError("TRADE_DIRECTION must be 'BOTH', 'BUY', or 'SELL'.")
 if DURATION_STAGE1_CANDLES <= 0 or DURATION_STAGE2_CANDLES <= DURATION_STAGE1_CANDLES or DURATION_STAGE3_CANDLES <= DURATION_STAGE2_CANDLES:
@@ -450,7 +736,7 @@ if DURATION_STAGE2_TP_REMAINING_PCT > DURATION_STAGE1_TP_REMAINING_PCT:
 # ============================================================
 
 print("-" * 75)
-print("OPTIMIZED SP2L TRADER VER13.0-Khakestar-SL-SessionAsia")
+print("OPTIMIZED SP2L TRADER VER14.0-MT5-HEALTH-MONITOR-US-Holidays-UTC")
 print("-" * 75)
 print("Symbol              :", SYMBOL)
 print("Point               :", BROKER_POINT)
@@ -470,6 +756,7 @@ print("Base risk percent   :", f"{RISK_PERCENT_PER_TRADE}% of equity at initial 
 print("Increase after TP   :", INCREASE_RISK_AFTER_TP)
 print("Risk step after TP  :", f"+{RISK_PERCENT_STEP_AFTER_TP} percentage point(s)")
 print("Maximum risk percent:", f"{MAX_RISK_PERCENT}%")
+print("Reset risk after maximum:", RESET_RISK_AFTER_MAX_REACHED)
 print("Second entry        :", USE_SECOND_ENTRY)
 print("Second entry volume :", SECOND_ENTRY_VOLUME_MULTIPLIER)
 print("EMA filter          :", USE_EMA_FILTER)
@@ -489,8 +776,10 @@ print(
 )
 print("No-trade time filter:", USE_NO_TRADE_TIME_FILTER)
 print("No-trade weekday map:", WEEKDAY_NO_TRADE_TIME)
-print("No-trade timezone   :", NO_TRADE_TIMEZONE)
-print("Broker server TZ    :", ALPARI_SERVER_TIMEZONE)
+print("MT5 rate timestamp TZ:", MT5_RATE_TIMESTAMP_TIMEZONE)
+print("No-trade reference TZ:", NO_TRADE_TIMEZONE)
+print("Broker display TZ   : auto-detected from MT5 tick at startup")
+print("Holiday session TZ  :", US_MARKET_HOLIDAY_TIMEZONE, "rollover", US_MARKET_HOLIDAY_SESSION_ROLLOVER_NY)
 print("Weekday filter      :", USE_WEEKDAY_FILTER)
 print("Trading days        :", TRADING_DAYS)
 print("Trade direction     :", TRADE_DIRECTION)
@@ -626,10 +915,11 @@ def is_in_utc_session(timestamp):
 
     ts = pd.Timestamp(timestamp)
 
-    # MT5 candle timestamps are naive chart/server time (UTC+3).
-    # Convert them to UTC before applying the UTC session window.
+    # Meta.GetRates converts MT5 epoch seconds to naive UTC timestamps.
+    # Never assume a fixed UTC+2/+3 broker offset; DST is irrelevant because
+    # the source timestamp is already UTC.
     if ts.tzinfo is None:
-        ts = ts.tz_localize("Etc/GMT-3")
+        ts = ts.tz_localize(ZoneInfo(MT5_RATE_TIMESTAMP_TIMEZONE))
     else:
         ts = ts.tz_convert("UTC")
 
@@ -665,7 +955,8 @@ def get_data(symbol):
         data = Meta.GetRates(
             symbol,
             NUMBER_OF_DATA,
-            timeFrame=TIMEFRAME
+            timeFrame=TIMEFRAME,
+            fromDate=datetime.now(timezone.utc)
         ).copy()
 
         if data.empty:
@@ -784,7 +1075,8 @@ def update_lightweight_data(symbol, data):
         latest = Meta.GetRates(
             symbol,
             LIGHTWEIGHT_CANDLES,
-            timeFrame=TIMEFRAME
+            timeFrame=TIMEFRAME,
+            fromDate=datetime.now(timezone.utc)
         ).copy()
 
         if latest.empty:
@@ -928,14 +1220,13 @@ def _minutes_of_day(timestamp):
 
 
 def _no_trade_reference_timestamp(timestamp):
-    """Convert an MT5 broker-server timestamp to the configured reference TZ."""
+    """Convert an MT5 rate timestamp (naive UTC) to the reference timezone."""
     ts = pd.Timestamp(timestamp)
     if pd.isna(ts):
         return None
 
-    # MT5 rate timestamps are normally naive and represent Alpari server time.
     if ts.tzinfo is None:
-        ts = ts.tz_localize(ZoneInfo(ALPARI_SERVER_TIMEZONE))
+        ts = ts.tz_localize(ZoneInfo(MT5_RATE_TIMESTAMP_TIMEZONE))
     return ts.tz_convert(ZoneInfo(NO_TRADE_TIMEZONE))
 
 
@@ -993,7 +1284,7 @@ def is_no_trade_time(timestamp):
             ("no_trade_time_conversion_error", str(exc)),
             "NO-TRADE TIME CONVERSION ERROR | "
             f"timestamp={timestamp} | "
-            f"broker_tz={ALPARI_SERVER_TIMEZONE} | "
+            f"rate_timestamp_tz={MT5_RATE_TIMESTAMP_TIMEZONE} | "
             f"reference_tz={NO_TRADE_TIMEZONE} | {exc}"
         )
         return False
@@ -1001,18 +1292,23 @@ def is_no_trade_time(timestamp):
 
 def _weekday_reference_time(timestamp):
     """
-    Use the latest MT5 candle timestamp while the feed is current.
+    Use the latest MT5 candle timestamp as UTC while the feed is current.
 
     When the market is closed, MT5 can keep returning the last candle from
-    Friday throughout the weekend. In that case, use the computer's current
-    calendar date for weekday testing so Sunday is not misidentified as Friday.
+    Friday throughout the weekend. In that case, use current UTC date for
+    weekday testing so Sunday is not misidentified as Friday.
     """
     if timestamp is None:
         return None
 
     try:
-        candle_time = timestamp.to_pydatetime() if hasattr(timestamp, "to_pydatetime") else timestamp
-        now = datetime.now(candle_time.tzinfo) if getattr(candle_time, "tzinfo", None) else datetime.now()
+        candle_time = pd.Timestamp(timestamp)
+        if pd.isna(candle_time):
+            return None
+        if candle_time.tzinfo is None:
+            candle_time = candle_time.tz_localize(ZoneInfo(MT5_RATE_TIMESTAMP_TIMEZONE))
+        candle_time = candle_time.tz_convert(timezone.utc).to_pydatetime()
+        now = datetime.now(timezone.utc)
         age_seconds = (now - candle_time).total_seconds()
 
         # A candle older than 24 hours is stale for weekday identification.
@@ -1031,6 +1327,8 @@ def is_weekday_blocked(timestamp):
         return False
 
     weekday_time = _weekday_reference_time(timestamp)
+    if weekday_time is None:
+        return False
     day_name = weekday_time.strftime("%A")
     return not bool(TRADING_DAYS.get(day_name, True))
 
@@ -1050,7 +1348,7 @@ def get_entry_block_reason(timestamp):
             ("no_trade_time_conversion_error", str(exc)),
             "NO-TRADE TIME CONVERSION ERROR | "
             f"timestamp={timestamp} | "
-            f"broker_tz={ALPARI_SERVER_TIMEZONE} | "
+            f"rate_timestamp_tz={MT5_RATE_TIMESTAMP_TIMEZONE} | "
             f"reference_tz={NO_TRADE_TIMEZONE} | {exc}"
         )
 
@@ -1486,6 +1784,333 @@ def detect_sell_setup(data):
 
 
 # ============================================================
+# SETUP SCAN DIAGNOSTICS (JSONL)
+# ============================================================
+# One compact record per newly observed candle. This intentionally runs before
+# the news/time filters and before Strategy's state-machine early returns, so
+# a candle is still recorded when no setup is detected or entry is blocked.
+_sp2l_last_diagnostic_candle = {}
+
+def _sp2l_json_safe(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): _sp2l_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_sp2l_json_safe(v) for v in value]
+    return str(value)
+
+def _sp2l_setup_condition_snapshot(data):
+    """Return detector booleans matching detect_buy_setup/detect_sell_setup."""
+    result = {"data_rows": int(len(data)) if data is not None else 0}
+    if data is None or len(data) < 5:
+        result.update({
+            "buy_detected": False, "sell_detected": False,
+            "detector_status": "INSUFFICIENT_DATA"
+        })
+        return result
+
+    o, h, l, c = data["open"], data["high"], data["low"], data["close"]
+    buy_color = (c.iloc[-4] > o.iloc[-4]) and (c.iloc[-3] > o.iloc[-3]) and (c.iloc[-2] > o.iloc[-2])
+    sell_color = (c.iloc[-4] < o.iloc[-4]) and (c.iloc[-3] < o.iloc[-3]) and (c.iloc[-2] < o.iloc[-2])
+    buy = {
+        "close_after_gt_spike": bool(c.iloc[-2] > c.iloc[-3]),
+        "open_after_gt_spike": bool(o.iloc[-2] > o.iloc[-3]),
+        "close_spike_gt_before": bool(c.iloc[-3] > c.iloc[-4]),
+        "open_spike_gt_before": bool(o.iloc[-3] > o.iloc[-4]),
+        "candle_color": bool(buy_color) if USE_CANDLE_COLOR_FILTER else True,
+        "p_gap": bool(l.iloc[-2] > h.iloc[-4] + P_GAP_PRICE),
+        "spike_body_vs_after": bool((c.iloc[-3] - o.iloc[-3]) > SPIKE_CANDLE_SIZE * (c.iloc[-2] - o.iloc[-2])),
+        "spike_body_vs_before": bool((c.iloc[-3] - o.iloc[-3]) > SPIKE_CANDLE_SIZE * (c.iloc[-4] - o.iloc[-4])),
+        "spike_low_structure": bool((l.iloc[-3] > l.iloc[-4]) and (l.iloc[-2] > l.iloc[-3])),
+    }
+    sell = {
+        "close_after_lt_spike": bool(c.iloc[-2] < c.iloc[-3]),
+        "open_after_lt_spike": bool(o.iloc[-2] < o.iloc[-3]),
+        "close_spike_lt_before": bool(c.iloc[-3] < c.iloc[-4]),
+        "open_spike_lt_before": bool(o.iloc[-3] < o.iloc[-4]),
+        "candle_color": bool(sell_color) if USE_CANDLE_COLOR_FILTER else True,
+        "p_gap": bool(h.iloc[-2] < l.iloc[-4] - P_GAP_PRICE),
+        "spike_body_vs_after": bool((o.iloc[-3] - c.iloc[-3]) > SPIKE_CANDLE_SIZE * (o.iloc[-2] - c.iloc[-2])),
+        "spike_body_vs_before": bool((o.iloc[-3] - c.iloc[-3]) > SPIKE_CANDLE_SIZE * (o.iloc[-4] - c.iloc[-4])),
+        "spike_high_structure": bool((h.iloc[-3] < h.iloc[-4]) and (h.iloc[-2] < h.iloc[-3])),
+    }
+    buy_detected = all(buy.values())
+    sell_detected = all(sell.values())
+    result.update({
+        "detector_status": "OK",
+        "buy_conditions": buy, "sell_conditions": sell,
+        "buy_detected": bool(buy_detected),
+        "sell_detected": bool(sell_detected),
+        "buy_failed_conditions": [k for k, v in buy.items() if not v],
+        "sell_failed_conditions": [k for k, v in sell.items() if not v],
+    })
+    return result
+
+def _sp2l_write_setup_scan_diagnostic(
+    symbol, data, current_candle_time, *, tick_ok, entry_block_reason,
+    news_active, position_exists, position_status, pending_setup, last_setup_time
+):
+    """Append one JSONL scan row for each new chart candle; never affect trading."""
+    if not SP2L_DIAGNOSTICS_ENABLED or current_candle_time is None:
+        return
+    candle_key = str(current_candle_time)
+    data_available = data is not None and not data.empty
+    dedupe_key = (candle_key, data_available)
+    if _sp2l_last_diagnostic_candle.get(symbol) == dedupe_key:
+        return
+    _sp2l_last_diagnostic_candle[symbol] = dedupe_key
+
+    try:
+        conditions = _sp2l_setup_condition_snapshot(data)
+        bars = {}
+        if data is not None and len(data) >= 4:
+            for offset, role in [(-1, "current"), (-2, "after_spike"), (-3, "spike"), (-4, "before_spike")]:
+                row = data.iloc[offset]
+                bars[role] = {
+                    "time": _sp2l_json_safe(data.index[offset]),
+                    "open": _sp2l_json_safe(row.get("open")),
+                    "high": _sp2l_json_safe(row.get("high")),
+                    "low": _sp2l_json_safe(row.get("low")),
+                    "close": _sp2l_json_safe(row.get("close")),
+                }
+
+        info = mt5.symbol_info(symbol)
+        tick = mt5.symbol_info_tick(symbol)
+        account = mt5.account_info()
+        symbol_facts = None
+        if info is not None:
+            symbol_facts = {
+                "name": getattr(info, "name", symbol),
+                "digits": getattr(info, "digits", None),
+                "point": getattr(info, "point", None),
+                "trade_tick_size": getattr(info, "trade_tick_size", None),
+                "volume_min": getattr(info, "volume_min", None),
+                "volume_step": getattr(info, "volume_step", None),
+                "volume_max": getattr(info, "volume_max", None),
+            }
+        tick_facts = None
+        if tick is not None:
+            tick_facts = {
+                "bid": getattr(tick, "bid", None),
+                "ask": getattr(tick, "ask", None),
+                "last": getattr(tick, "last", None),
+                "time_msc": getattr(tick, "time_msc", None),
+            }
+
+        if not conditions.get("buy_detected") and not conditions.get("sell_detected"):
+            detector_result = "NO_SETUP"
+        elif conditions.get("buy_detected") and conditions.get("sell_detected"):
+            detector_result = "BOTH_DIRECTIONS_TRUE"
+        elif conditions.get("buy_detected"):
+            detector_result = "BUY_CANDIDATE"
+        else:
+            detector_result = "SELL_CANDIDATE"
+
+        direction_allowed = {
+            "BUY": TRADE_DIRECTION in ("BUY", "BOTH"),
+            "SELL": TRADE_DIRECTION in ("SELL", "BOTH"),
+        }
+        strategy_gate_reasons = []
+        if news_active:
+            strategy_gate_reasons.append("NEWS_BLOCK")
+        if entry_block_reason:
+            strategy_gate_reasons.append(str(entry_block_reason))
+        if position_exists:
+            strategy_gate_reasons.append("POSITION_ALREADY_OPEN")
+        if position_status:
+            strategy_gate_reasons.append("STRATEGY_STATUS_ACTIVE")
+        if pending_setup is not None:
+            strategy_gate_reasons.append("PENDING_SETUP_ALREADY_EXISTS")
+        if conditions.get("buy_detected") and not direction_allowed["BUY"]:
+            strategy_gate_reasons.append("TRADE_DIRECTION_BLOCKS_BUY")
+        if conditions.get("sell_detected") and not direction_allowed["SELL"]:
+            strategy_gate_reasons.append("TRADE_DIRECTION_BLOCKS_SELL")
+        if last_setup_time is not None and str(last_setup_time) == candle_key:
+            strategy_gate_reasons.append("SETUP_CANDLE_ALREADY_CONSUMED")
+
+        row = {
+            "event": "M1_SETUP_SCAN",
+            "logged_at_chart_time": _news_log_time(symbol),
+            "logged_at_utc": datetime.now(timezone.utc).isoformat(),
+            "version": __version__,
+            "magic": MAGIC,
+            "symbol": symbol,
+            "timeframe": "M1",
+            "current_candle_time": candle_key,
+            "data_rows": int(len(data)) if data is not None else 0,
+            "bars": bars,
+            "detector_result": detector_result,
+            "conditions": conditions,
+            "settings": {
+                "spike_candle_size": SPIKE_CANDLE_SIZE,
+                "use_candle_color_filter": USE_CANDLE_COLOR_FILTER,
+                "p_gap_points": PGAP_POINTS,
+                "p_gap_price": P_GAP_PRICE,
+                "broker_point": BROKER_POINT,
+                "trade_direction": TRADE_DIRECTION,
+                "entry_immediately_after_fvg": ENTRY_IMMEDIATELY_AFTER_FVG,
+                "limit_order": LIMIT_ORDER,
+                "limit_order_price_source": LIMIT_ORDER_PRICE_SOURCE,
+            },
+            "runtime": {
+                "tick_ok": bool(tick_ok),
+                "tick_age_seconds": _mt5_tick_age,
+                "tick_health_error": _mt5_last_health_error,
+                "tick_progress_age_seconds": (
+                    max(0.0, time_module.time() - _mt5_last_tick_observed_wall)
+                    if _mt5_last_tick_observed_wall is not None else None
+                ),
+                "broker_offset_detected": Meta.IsBrokerOffsetDetected(),
+                "broker_offset_seconds": Meta.GetBrokerOffsetSeconds() if Meta.IsBrokerOffsetDetected() else None,
+                "tick_health_role": "setup_scan_not_gated; order execution independently validates a fresh or advancing tick",
+                "news_active": bool(news_active),
+                "entry_block_reason": entry_block_reason,
+                "position_exists": position_exists,
+                "strategy_status": bool(position_status),
+                "pending_setup_exists": pending_setup is not None,
+                "last_setup_time": _sp2l_json_safe(last_setup_time),
+                "direction_allowed": direction_allowed,
+                "strategy_gate_reasons": strategy_gate_reasons,
+                "account_server": getattr(account, "server", None) if account is not None else None,
+                "account_company": getattr(account, "company", None) if account is not None else None,
+                "symbol_info": symbol_facts,
+                "tick": tick_facts,
+                "spread": (float(tick.ask) - float(tick.bid)) if tick is not None and getattr(tick, "ask", 0) and getattr(tick, "bid", 0) else None,
+            },
+        }
+        target = Path(SP2L_DIAGNOSTICS_FILE)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False, default=_sp2l_json_safe, separators=(",", ":")) + "\n")
+            handle.flush()
+    except Exception as exc:
+        # Diagnostics are strictly fail-open: a file/logging problem must not
+        # interrupt or alter the trading loop. Log the error once per candle.
+        _log_state_once(
+            ("sp2l_diagnostics_write_error", symbol, candle_key),
+            f"SP2L DIAGNOSTICS WARNING | could not write scan row for {symbol} {candle_key}: {type(exc).__name__}: {exc}"
+        )
+
+
+# Execution diagnostics are event-based (not heartbeat-based).  A short
+# per-setup throttle prevents a temporarily invalid quote from flooding JSONL.
+_sp2l_execution_diag_last = {}
+
+def _sp2l_write_execution_diagnostic(symbol, event, *, setup_time=None, direction=None,
+                                     entry_price=None, tick=None, tick_age=None,
+                                     tick_healthy=None, cached_tick_ok=None,
+                                     cached_tick_age=None, price_valid=None,
+                                     reason=None, elapsed_ms=None, result=None,
+                                     throttle_key=None, throttle_seconds=1.0, **extra):
+    """Append one execution-stage event to the existing per-MAGIC JSONL file."""
+    if not SP2L_DIAGNOSTICS_ENABLED:
+        return
+    try:
+        now_mono = time_module.perf_counter()
+        if throttle_key is not None:
+            previous = _sp2l_execution_diag_last.get(throttle_key, 0.0)
+            if now_mono - previous < float(throttle_seconds):
+                return
+            _sp2l_execution_diag_last[throttle_key] = now_mono
+            if len(_sp2l_execution_diag_last) > 2000:
+                _sp2l_execution_diag_last.clear()
+        tick_data = None
+        if tick is not None:
+            tick_data = {
+                "bid": getattr(tick, "bid", None),
+                "ask": getattr(tick, "ask", None),
+                "last": getattr(tick, "last", None),
+                "time_msc": getattr(tick, "time_msc", None),
+            }
+        row = {
+            "event": str(event),
+            # Use the already-detected broker offset; never make another MT5
+            # rates request from inside the order-submission diagnostic path.
+            "logged_at_chart_time": _broker_chart_time_text(datetime.now(timezone.utc), include_timezone=True),
+            "logged_at_utc": datetime.now(timezone.utc).isoformat(),
+            "perf_counter_ns": time_module.perf_counter_ns(),
+            "version": __version__,
+            "magic": MAGIC,
+            "symbol": symbol,
+            "setup_time": _sp2l_json_safe(setup_time),
+            "direction": direction,
+            "entry_price": entry_price,
+            "tick": tick_data,
+            "tick_age_seconds": tick_age,
+            "tick_healthy_at_execution": tick_healthy,
+            "cached_tick_ok": cached_tick_ok,
+            "cached_tick_age_seconds": cached_tick_age,
+            "limit_price_valid": price_valid,
+            "reason": reason,
+            "elapsed_ms": elapsed_ms,
+            "result": _sp2l_json_safe(result),
+        }
+        if extra:
+            row.update({k: _sp2l_json_safe(v) for k, v in extra.items()})
+        target = Path(SP2L_DIAGNOSTICS_FILE)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False, default=_sp2l_json_safe, separators=(",", ":")) + "\n")
+            handle.flush()
+    except Exception as exc:
+        _log_state_once(
+            ("sp2l_execution_diagnostics_write_error", symbol),
+            f"SP2L EXECUTION DIAGNOSTICS WARNING | {type(exc).__name__}: {exc}"
+        )
+
+def _get_fresh_execution_tick(symbol):
+    """Read a live quote now and independently validate its broker-corrected age."""
+    try:
+        terminal = mt5.terminal_info()
+        if terminal is None or not bool(getattr(terminal, "connected", False)):
+            return False, None, None, "MT5_NOT_CONNECTED"
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            return False, None, None, "TICK_UNAVAILABLE"
+        bid = float(getattr(tick, "bid", 0.0) or 0.0)
+        ask = float(getattr(tick, "ask", 0.0) or 0.0)
+        time_msc = int(getattr(tick, "time_msc", 0) or 0)
+        if bid <= 0 or ask <= 0 or ask < bid or time_msc <= 0:
+            return False, tick, None, "INVALID_TICK_FIELDS"
+        # Use the same dual-interpretation age validation as the health poll.
+        # If absolute wall-clock interpretation is unavailable, accept only a
+        # tick that has demonstrably advanced since the last health sample.
+        age, age_basis = Meta.GetFreshTickAgeSeconds(
+            time_msc, max_age_seconds=MT5_MAX_TICK_AGE_SECONDS,
+            now_epoch=time_module.time()
+        )
+        if age is not None:
+            return True, tick, age, None
+
+        tick_progress_ok = False
+        if _mt5_last_tick_time_msc is not None and time_msc >= _mt5_last_tick_time_msc:
+            tick_advance = (time_msc - _mt5_last_tick_time_msc) / 1000.0
+            tick_progress_ok = (
+                0.0 < tick_advance <= 300.0
+                or (tick_advance == 0.0 and _market_tick_healthy)
+            )
+        if (
+            tick_progress_ok
+            and _mt5_last_tick_observed_wall is not None
+            and time_module.time() - _mt5_last_tick_observed_wall <= MT5_MAX_TICK_AGE_SECONDS
+        ):
+            return True, tick, max(0.0, time_module.time() - _mt5_last_tick_observed_wall), None
+
+        return False, tick, None, age_basis or "TICK_STALE"
+    except Exception as exc:
+        return False, None, None, f"{type(exc).__name__}: {exc}"
+
+
+# ============================================================
 # PENDING SETUP
 # ============================================================
 
@@ -1743,7 +2368,7 @@ def _price_is_on_correct_ema_side(price, ema, direction):
 
 def _limit_reference_ema(data):
     """Use the EMA from the same completed candle that supplies the limit price."""
-    
+  
     if LIMIT_ORDER_PRICE_SOURCE == "PULLBACK_LOW":
         return _ema_value_at(data, -2)
     return None
@@ -1821,31 +2446,41 @@ def check_pending_buy(
     current_candle_time = data.index[-1]
 
     if LIMIT_ORDER:
-        # ENTRY_IMMEDIATELY_AFTER_FVG=True means exactly one limit order may
-        # be placed on the candle after the spike. If that candle passes,
-        # the pattern expires; no later repricing is allowed.
+        # Reconcile a broker-placed order BEFORE evaluating candle expiry.
+        # During an MT5 fill transition, orders_get() can stop returning the
+        # pending order a little before positions_get() exposes the position.
+        if pending.get("limit_order_placed", False):
+            state = Meta.run(
+                symbol, False, False, lot, magic=MAGIC,
+                pending_action="state",
+                pending_ticket=pending.get("limit_order_ticket"),
+                pending_setup_time=pending.get("setup_time")
+            )
+            if state is None or not state.get("query_ok", False):
+                return None
+
+            order = state.get("order")
+            position = state.get("position")
+            if position is not None:
+                return None
+            if order is None:
+                # Empty live snapshots are NOT proof that the order was
+                # cancelled. Keep the setup until MT5 history confirms a
+                # terminal non-fill, or confirms a fill (position may follow).
+                if state.get("historical_fill", False):
+                    return None
+                if not state.get("historical_terminal", False):
+                    return None
+                if state.get("historical_terminal", False):
+                    return "EXPIRED"
+
+        # A never-placed setup expires when its one eligible candle passes.
+        # A placed order reaches this point only after broker-state reconciliation.
         if (
             ENTRY_IMMEDIATELY_AFTER_FVG
             and current_candle_time != pending["setup_time"]
         ):
             return "EXPIRED"
-
-        if pending.get("limit_order_placed", False):
-            state = Meta.run(
-                symbol, False, False, lot, magic=MAGIC,
-                pending_action="state"
-            )
-            if state is None or not state.get("query_ok", False):
-                # Never invalidate a live setup because MT5 temporarily failed
-                # to answer. Reconcile it on the next polling cycle.
-                return None
-
-            order = state.get("order")
-            position = state.get("position")
-            if order is None:
-                # The order may have filled and moved from orders_get() to
-                # positions_get(). Invalidate only when both are genuinely absent.
-                return None if position is not None else "INVALID"
 
         try:
             entry = _limit_price_for_buy(data)
@@ -1859,16 +2494,6 @@ def check_pending_buy(
 
         if result in (None, "INVALID"):
             return result
-
-        # A quote-side mismatch is temporary, not a strategy invalidation.
-        # Keep the setup alive and retry on the next poll while it is eligible.
-        if not pending.get("limit_order_placed", False) and not _limit_order_price_is_valid(symbol, "BUY", entry):
-            _log_state_once(
-                ("limit_price_wait", str(pending.get("setup_time")), "BUY"),
-                f"{Fore.YELLOW}LIMIT ORDER WAITING | BUY | price:{round(entry, DIGITS)} "
-                f"is temporarily on the wrong side of market; setup retained for retry.{Style.RESET_ALL}"
-            )
-            return None
 
         result["limit_order"] = True
         result["limit_price"] = entry
@@ -1963,28 +2588,41 @@ def check_pending_sell(
     current_candle_time = data.index[-1]
 
     if LIMIT_ORDER:
+        # Reconcile a broker-placed order BEFORE evaluating candle expiry.
+        # During an MT5 fill transition, orders_get() can stop returning the
+        # pending order a little before positions_get() exposes the position.
+        if pending.get("limit_order_placed", False):
+            state = Meta.run(
+                symbol, False, False, lot, magic=MAGIC,
+                pending_action="state",
+                pending_ticket=pending.get("limit_order_ticket"),
+                pending_setup_time=pending.get("setup_time")
+            )
+            if state is None or not state.get("query_ok", False):
+                return None
+
+            order = state.get("order")
+            position = state.get("position")
+            if position is not None:
+                return None
+            if order is None:
+                # Empty live snapshots are NOT proof that the order was
+                # cancelled. Keep the setup until MT5 history confirms a
+                # terminal non-fill, or confirms a fill (position may follow).
+                if state.get("historical_fill", False):
+                    return None
+                if not state.get("historical_terminal", False):
+                    return None
+                if state.get("historical_terminal", False):
+                    return "EXPIRED"
+
+        # A never-placed setup expires when its one eligible candle passes.
+        # A placed order reaches this point only after broker-state reconciliation.
         if (
             ENTRY_IMMEDIATELY_AFTER_FVG
             and current_candle_time != pending["setup_time"]
         ):
             return "EXPIRED"
-
-        if pending.get("limit_order_placed", False):
-            state = Meta.run(
-                symbol, False, False, lot, magic=MAGIC,
-                pending_action="state"
-            )
-            if state is None or not state.get("query_ok", False):
-                # Never invalidate a live setup because MT5 temporarily failed
-                # to answer. Reconcile it on the next polling cycle.
-                return None
-
-            order = state.get("order")
-            position = state.get("position")
-            if order is None:
-                # The order may have filled and moved from orders_get() to
-                # positions_get(). Invalidate only when both are genuinely absent.
-                return None if position is not None else "INVALID"
 
         try:
             entry = _limit_price_for_sell(data)
@@ -1998,16 +2636,6 @@ def check_pending_sell(
 
         if result in (None, "INVALID"):
             return result
-
-        # A quote-side mismatch is temporary, not a strategy invalidation.
-        # Keep the setup alive and retry on the next poll while it is eligible.
-        if not pending.get("limit_order_placed", False) and not _limit_order_price_is_valid(symbol, "SELL", entry):
-            _log_state_once(
-                ("limit_price_wait", str(pending.get("setup_time")), "SELL"),
-                f"{Fore.YELLOW}LIMIT ORDER WAITING | SELL | price:{round(entry, DIGITS)} "
-                f"is temporarily on the wrong side of market; setup retained for retry.{Style.RESET_ALL}"
-            )
-            return None
 
         result["limit_order"] = True
         result["limit_price"] = entry
@@ -2260,7 +2888,7 @@ def manage_trade_duration(symbol, position_row, lot, magic=MAGIC, current_candle
         print(
             f"{Fore.CYAN}DURATION MANAGEMENT | TRACKING STARTED | "
             f"{('BUY' if direction_buy else 'SELL')} ticket:{ticket} | "
-            f"baseline candle:{candle_ts.strftime('%Y-%m-%d %H:%M:%S')} UTC | "
+            f"baseline candle:{_broker_chart_time_text(candle_ts)} broker chart | "
             f"Stage 1 earliest after {DURATION_STAGE1_CANDLES} complete candles. "
             f"No SL/TP change on this cycle.{Style.RESET_ALL}"
         )
@@ -2602,7 +3230,7 @@ def get_consecutive_tp_streak(symbol, magic=MAGIC):
 
 
 def get_effective_risk_percent(symbol, magic=MAGIC):
-    """Base equity-risk percentage plus optional consecutive-TP increments, capped."""
+    """Base equity-risk percentage plus optional TP progression and reset cycle."""
     base_pct = float(RISK_PERCENT_PER_TRADE)
     if not math.isfinite(base_pct) or base_pct <= 0:
         raise ValueError("RISK_PERCENT_PER_TRADE must be a positive number")
@@ -2614,7 +3242,17 @@ def get_effective_risk_percent(symbol, magic=MAGIC):
     max_pct = float(MAX_RISK_PERCENT)
     if not math.isfinite(max_pct) or max_pct <= 0:
         raise ValueError("MAX_RISK_PERCENT must be a positive number")
-    effective_pct = min(base_pct + streak * step, max_pct)
+
+    risk_streak = streak
+    if RESET_RISK_AFTER_MAX_REACHED and step > 0 and base_pct < max_pct:
+        # The trade after the first TP streak that reaches the cap
+        # starts again at base risk. The TP streak itself remains intact
+        # for reporting; only the risk-progression index cycles.
+        increments_to_max = int(math.ceil((max_pct - base_pct) / step - 1e-12))
+        cycle_length = max(1, increments_to_max + 1)
+        risk_streak = streak % cycle_length
+
+    effective_pct = min(base_pct + risk_streak * step, max_pct)
     return effective_pct, streak
 
 
@@ -2868,7 +3506,8 @@ def Strategy(
 
                 state = Meta.run(
                     symbol, False, False, lot, magic=MAGIC,
-                    pending_action="state"
+                    pending_action="state", pending_ticket=ticket,
+                    pending_setup_time=pending_setup.get("setup_time")
                 )
 
                 if state is None or not state.get("query_ok", False):
@@ -2900,14 +3539,37 @@ def Strategy(
                     # order changed state or the request did not settle.
                     # Do not falsely report it as cancelled.
 
-                else:
+                elif state.get("historical_fill", False):
+                    _log_state_once(
+                        ("limit_fill_history_wait", ticket),
+                        f"{Fore.YELLOW}LIMIT FILL CONFIRMED IN MT5 HISTORY | ticket:{ticket} | waiting for live position snapshot; setup retained.{Style.RESET_ALL}"
+                    )
+                    # A deal exists: never discard the setup while the live
+                    # position snapshot is catching up with the deal history.
+
+                elif state.get("historical_terminal", False):
                     _clear_state_log(("limit_expiry_unconfirmed", ticket))
                     _clear_state_log(("limit_expiry_cancel_unconfirmed", ticket))
+                    _clear_state_log(("limit_fill_history_wait", ticket))
                     _log_state_once(
                         ("limit_expired_confirmed", ticket),
-                        f"{Fore.YELLOW}LIMIT ORDER EXPIRED -> MT5 confirms no pending order and no open position.{Style.RESET_ALL}"
+                        f"{Fore.YELLOW}LIMIT ORDER TERMINAL WITHOUT FILL -> setup safely cleared | ticket:{ticket}.{Style.RESET_ALL}"
                     )
                     pending_setup = None
+
+                else:
+                    _log_state_once(
+                        ("limit_expiry_history_wait", ticket),
+                        f"{Fore.YELLOW}LIMIT ORDER FINAL STATE PENDING | ticket:{ticket} | "
+                        f"history_checked:{state.get('history_checked', False)} | "
+                        f"order_found:{state.get('history_order_found', False)} | "
+                        f"deals:{state.get('history_deal_count', 0)} | "
+                        f"source:{state.get('history_source', 'unknown')} | "
+                        f"state:{state.get('historical_state')} | "
+                        f"error:{state.get('history_error') or 'none'} | retaining setup.{Style.RESET_ALL}"
+                    )
+                    # No definitive broker evidence yet. Do not infer cancel
+                    # from a transient gap between orders_get/positions_get.
 
             else:
                 pending_setup = None
@@ -2932,12 +3594,35 @@ def Strategy(
                         # broker-price condition, not an SP2L invalidation.
                         # Keep the existing valid pending order alive and wait
                         # for the next reference candle.
-                        if not _limit_order_price_is_valid(symbol, direction, new_limit_price):
+                        repricing_tick_ok, repricing_tick, repricing_tick_age, repricing_tick_reason = (
+                            _get_fresh_execution_tick(symbol)
+                        )
+                        repricing_price_valid = (
+                            repricing_tick_ok
+                            and repricing_tick is not None
+                            and (
+                                new_limit_price < float(repricing_tick.ask)
+                                if direction == "BUY"
+                                else new_limit_price > float(repricing_tick.bid)
+                            )
+                        )
+                        _sp2l_write_execution_diagnostic(
+                            symbol, "LIMIT_ORDER_REPRICE_PRECHECK",
+                            setup_time=pending_setup.get("setup_time"),
+                            direction=direction, entry_price=new_limit_price,
+                            tick=repricing_tick, tick_age=repricing_tick_age,
+                            tick_healthy=repricing_tick_ok, price_valid=repricing_price_valid,
+                            reason=repricing_tick_reason or (None if repricing_price_valid else "LIMIT_PRICE_WRONG_SIDE"),
+                            throttle_key=(str(pending_setup.get("setup_time")), direction, "reprice"),
+                            throttle_seconds=1.0,
+                        )
+                        if not repricing_price_valid:
                             pending_setup["limit_reference_time"] = result.get("limit_reference_time")
+                            wait_reason = repricing_tick_reason or "new price is already on the market side"
                             print(
                                 f"{Fore.YELLOW}LIMIT ORDER NOT REPRICED | "
-                                f"{direction} | new price:{round(new_limit_price, DIGITS)} "
-                                f"is already on the market side; existing order retained."
+                                f"{direction} | new price:{round(new_limit_price, DIGITS)} | "
+                                f"{wait_reason}; existing order retained."
                                 f"{Style.RESET_ALL}"
                             )
                         else:
@@ -3526,7 +4211,7 @@ def log_sr_decision(direction, entry, sl, tp, level, log_only=True, setup_time=N
 
     print()
     print(f"{Fore.YELLOW if log_only else Fore.RED}SR FILTER {'LOG ONLY' if log_only else 'BLOCKED'} | {direction}{Style.RESET_ALL}")
-    print(f"Signal candle   : {entry_time if entry_time is not None else 'UNKNOWN'} (chart/server time)")
+    print(f"Signal candle   : {_broker_chart_time_text(entry_time)} (broker chart time)")
     print(f"Entry           : {round(float(entry), DIGITS)}")
     print(f"SL / TP         : {round(float(sl), DIGITS)} / {round(float(tp), DIGITS)}")
     print(f"Blocking level  : {level.get('type')} @ {round(float(level.get('price')), DIGITS)}")
@@ -3559,9 +4244,7 @@ def _market_status_log_time(chart_time=None):
     try:
         if hasattr(value, "to_pydatetime"):
             value = value.to_pydatetime()
-        if isinstance(value, datetime):
-            return value.strftime("%Y-%m-%d %H:%M:%S")
-        return pd.Timestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+        return _broker_chart_time_text(value)
     except Exception:
         return str(value)
 
@@ -3708,8 +4391,8 @@ def log_market_status_decision(direction, payload, log_only=True, setup_time=Non
     color = Fore.YELLOW if blocked and log_only else Fore.RED if blocked else Fore.GREEN
     print()
     print(f"{color}[{_market_status_log_time()}] MARKET STATUS FILTER | {heading} | {direction}{Style.RESET_ALL}")
-    print(f"Setup time      : {setup_time if setup_time is not None else 'UNKNOWN'}")
-    print(f"Signal time     : {entry_time if entry_time is not None else 'UNKNOWN'}")
+    print(f"Setup time      : {_broker_chart_time_text(setup_time)}")
+    print(f"Signal time     : {_broker_chart_time_text(entry_time)}")
     print(f"Market state    : {payload.get('market_state', 'UNKNOWN')} / {payload.get('trend_strength', 'UNKNOWN')}")
     print(f"BUY / SELL      : {payload.get('allow_buy')} / {payload.get('allow_sell')}")
     print(f"Permission score: {payload.get('permission_score', 'N/A')}")
@@ -3725,8 +4408,8 @@ def log_market_status_decision(direction, payload, log_only=True, setup_time=Non
 def read_news_status(status_file, previous_state=None):
     """Read news_status.json with short retries for transient Windows file races.
 
-    The last valid cached state is retained on failure, but marked unavailable;
-    callers must not treat a stale cached False as permission to enter a trade.
+    The last valid cached state is retained for diagnostics, but any read error
+    forces a real reopen on the next retry (bypassing the mtime cache).
     """
     if previous_state is None:
         previous_state = {
@@ -3744,7 +4427,10 @@ def read_news_status(status_file, previous_state=None):
             mtime_ns = stat_before.st_mtime_ns
             age_seconds = max(0.0, time_module.time() - stat_before.st_mtime)
 
-            if previous_state.get("_mtime_ns") == mtime_ns:
+            if (
+                previous_state.get("_mtime_ns") == mtime_ns
+                and not previous_state.get("_force_reload", False)
+            ):
                 effective_max_age = (
                     NEWS_STATUS_MAX_AGE_SECONDS
                     + NEWS_STATUS_REFRESH_GRACE_SECONDS
@@ -3758,6 +4444,7 @@ def read_news_status(status_file, previous_state=None):
                 state = dict(previous_state)
                 state["error"] = f"stale_{int(age_seconds)}s"
                 state["_available"] = False
+                state["_force_reload"] = True
                 state["_age_seconds"] = int(age_seconds)
                 return state, False, False
 
@@ -3788,10 +4475,12 @@ def read_news_status(status_file, previous_state=None):
             if age_seconds > NEWS_STATUS_MAX_AGE_SECONDS:
                 merged["error"] = f"stale_{int(age_seconds)}s"
                 merged["_available"] = False
+                merged["_force_reload"] = True
                 return merged, True, False
 
             merged["error"] = ""
             merged["_available"] = True
+            merged["_force_reload"] = False
             return merged, True, True
 
         except Exception as exc:
@@ -3799,12 +4488,15 @@ def read_news_status(status_file, previous_state=None):
             if attempt < len(retry_delays):
                 time_module.sleep(retry_delays[attempt])
 
-    # Keep the last valid data for diagnostics/state continuity, but explicitly
-    # mark it unavailable so the news filter's existing fail-safe path applies.
+    # Keep the last valid data for diagnostics/state continuity, mark it
+    # unavailable, and force a real reopen on the next short retry.
     state = dict(previous_state)
     state["error"] = last_error
-    state["_available"] = False
-    return state, False, False
+    # Keep the last known valid availability/state during a transient read
+    # failure. The next short retry will forcibly reopen and parse the file.
+    state["_available"] = bool(previous_state.get("_available", False))
+    state["_force_reload"] = True
+    return state, False, bool(state["_available"])
 
 
 def _news_close_position(position):
@@ -3899,9 +4591,65 @@ def _news_cancel_pending_order(order):
         return False
 
 
-def _news_log_time():
-    """Return local SP2L log time with second precision."""
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def _news_log_time(symbol=None, chart_time=None):
+    """Return the latest MT5 candle time in broker/chart timezone for display.
+
+    Meta.GetRates timestamps are naive UTC internally. Convert only at this
+    presentation boundary; tick seconds remain timezone-independent.
+    """
+    symbol = symbol or SYMBOL
+    candle_time = chart_time
+
+    # Refresh the current chart candle only when the caller did not already
+    # provide one. This path is used only when a NEWS FILTER message is logged.
+    if candle_time is None and symbol:
+        try:
+            latest = Meta.GetRates(
+                symbol, 1, timeFrame=TIMEFRAME,
+                fromDate=datetime.now(timezone.utc)
+            )
+            if latest is not None and not latest.empty:
+                candle_time = latest.index[-1]
+        except Exception:
+            pass
+
+    if candle_time is None:
+        candle_time = _market_status_chart_time
+
+    if candle_time is None:
+        return "BROKER CHART TIME UNAVAILABLE"
+
+    try:
+        if hasattr(candle_time, "to_pydatetime"):
+            candle_time = candle_time.to_pydatetime()
+        if not isinstance(candle_time, datetime):
+            candle_time = pd.Timestamp(candle_time).to_pydatetime()
+
+        second = None
+        if symbol:
+            try:
+                tick = mt5.symbol_info_tick(symbol)
+                if tick is not None:
+                    tick_time_msc = int(getattr(tick, "time_msc", 0) or 0)
+                    if tick_time_msc > 0:
+                        second = (tick_time_msc // 1000) % 60
+                    else:
+                        tick_time = int(getattr(tick, "time", 0) or 0)
+                        if tick_time > 0:
+                            second = tick_time % 60
+            except Exception:
+                pass
+
+        # If MT5 has no current tick, retain the broker candle timestamp.
+        if second is None:
+            second = int(candle_time.second)
+
+        if candle_time.tzinfo is None:
+            candle_time = candle_time.replace(tzinfo=timezone.utc)
+        broker_time = candle_time.astimezone(BROKER_CHART_TZ)
+        return broker_time.strftime("%Y-%m-%d %H:%M:") + f"{second:02d} {broker_time.tzname()}"
+    except Exception:
+        return str(candle_time)
 
 
 def handle_news_activation(symbol, news_state):
@@ -3911,11 +4659,17 @@ def handle_news_activation(symbol, news_state):
 
     event = news_state.get("event") or "High-impact news"
     currency = news_state.get("currency") or ""
-    event_time = news_state.get("event_time_broker") or ""
-    block_start = news_state.get("block_start") or ""
-    block_end = news_state.get("block_end") or ""
+    event_time = _broker_chart_event_time_text(
+        news_state.get("event_time_broker") or news_state.get("event_time_utc") or ""
+    )
+    block_start = _broker_chart_event_time_text(
+        news_state.get("block_start_broker") or news_state.get("block_start_utc") or news_state.get("block_start") or ""
+    )
+    block_end = _broker_chart_event_time_text(
+        news_state.get("block_end_broker") or news_state.get("block_end_utc") or news_state.get("block_end") or ""
+    )
 
-    now_text = _news_log_time()
+    now_text = _news_log_time(symbol)
 
     print()
     print(
@@ -3947,7 +4701,7 @@ def handle_news_activation(symbol, news_state):
         except BaseException as e:
             positions = None
             print(
-                f"{Fore.RED}NEWS FILTER | {_news_log_time()} | "
+                f"{Fore.RED}NEWS FILTER | {_news_log_time(symbol)} | "
                 f"positions_get failed: {str(e)}{Style.RESET_ALL}"
             )
 
@@ -3965,18 +4719,18 @@ def handle_news_activation(symbol, news_state):
                         closed_count += 1
 
             print(
-                f"{Fore.RED}NEWS FILTER | {_news_log_time()} | "
+                f"{Fore.RED}NEWS FILTER | {_news_log_time(symbol)} | "
                 f"positions close result: {closed_count}/{matching_count}"
                 f"{Style.RESET_ALL}"
             )
         else:
             print(
-                f"{Fore.RED}NEWS FILTER | {_news_log_time()} | "
+                f"{Fore.RED}NEWS FILTER | {_news_log_time(symbol)} | "
                 f"no matching open positions to close.{Style.RESET_ALL}"
             )
     else:
         print(
-            f"{Fore.YELLOW}NEWS FILTER | {_news_log_time()} | "
+            f"{Fore.YELLOW}NEWS FILTER | {_news_log_time(symbol)} | "
             f"position closing disabled by setting.{Style.RESET_ALL}"
         )
 
@@ -3987,7 +4741,7 @@ def handle_news_activation(symbol, news_state):
     except BaseException as e:
         orders = None
         print(
-            f"{Fore.RED}NEWS FILTER | {_news_log_time()} | "
+            f"{Fore.RED}NEWS FILTER | {_news_log_time(symbol)} | "
             f"orders_get failed: {str(e)}{Style.RESET_ALL}"
         )
 
@@ -4006,7 +4760,7 @@ def handle_news_activation(symbol, news_state):
 
         if matching_orders:
             print(
-                f"{Fore.RED}NEWS FILTER | {_news_log_time()} | "
+                f"{Fore.RED}NEWS FILTER | {_news_log_time(symbol)} | "
                 f"pending orders cancelled: {cancelled_orders}/{matching_orders}"
                 f"{Style.RESET_ALL}"
             )
@@ -4021,38 +4775,38 @@ def log_spike_blocked_by_news(data, news_state, last_logged_key):
     candle_key = str(data.index[-1])
 
     if buy and not sell:
-        key = (candle_key, "BUY", news_state.get("event_id"))
+        key = (candle_key, "BUY", _news_activation_time_key(news_state))
         if key != last_logged_key:
             print()
             print(
-                f"{Fore.YELLOW}NEWS FILTER | {_news_log_time()} | "
+                f"{Fore.YELLOW}NEWS FILTER | {_news_log_time(SYMBOL, data.index[-1])} | "
                 f"BUY SPIKE DETECTED -> ENTRY BLOCKED BY HIGH-IMPACT NEWS"
                 f"{Style.RESET_ALL}"
             )
             event_text = news_state.get("event") or "High-impact news"
             currency_text = news_state.get("currency") or ""
-            event_time_text = news_state.get("event_time_broker") or ""
+            event_time_text = _broker_chart_event_time_text(news_state.get("event_time_broker") or news_state.get("event_time_utc") or "")
             print("News event :", event_text)
             if currency_text:
                 print("Currency   :", currency_text)
             if event_time_text:
                 print("News time  :", event_time_text)
-            print("Candle     :", candle_key)
+            print("Candle     :", _broker_chart_time_text(data.index[-1]))
             last_logged_key = key
 
     elif sell and not buy:
-        key = (candle_key, "SELL", news_state.get("event_id"))
+        key = (candle_key, "SELL", _news_activation_time_key(news_state))
         if key != last_logged_key:
             print()
             print(
-                f"{Fore.YELLOW}NEWS FILTER | {_news_log_time()} | "
+                f"{Fore.YELLOW}NEWS FILTER | {_news_log_time(SYMBOL, data.index[-1])} | "
                 f"SELL SPIKE DETECTED -> ENTRY BLOCKED BY HIGH-IMPACT NEWS"
                 f"{Style.RESET_ALL}"
             )
             print("News event :", news_state.get("event", "High-impact news"))
             print("Currency   :", news_state.get("currency", ""))
-            print("News time  :", news_state.get("event_time_broker", ""))
-            print("Candle     :", candle_key)
+            print("News time  :", _broker_chart_event_time_text(news_state.get("event_time_broker") or news_state.get("event_time_utc") or ""))
+            print("Candle     :", _broker_chart_time_text(data.index[-1]))
             last_logged_key = key
 
     return last_logged_key
@@ -4099,6 +4853,792 @@ print("-" * 75)
 symbols_list = {
     SYMBOL: [SYMBOL, LOT],
 }
+
+
+# ============================================================
+# MONITOR_ONLY REPORTING / CHECKPOINT
+# ============================================================
+
+_monitor_only_store = {
+    "schema_version": 1,
+    "magic": int(MAGIC),
+    "symbol": SYMBOL,
+    "timezone": "UTC",
+    "daily_reports": {},
+    "checkpoint": None,
+}
+_monitor_only_last_daily_save = None
+_monitor_only_last_save_attempt_monotonic = 0.0
+_monitor_only_calendar_cache = None
+_monitor_only_calendar_cache_mtime = None
+
+
+def _monitor_only_utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _monitor_only_date_text(value=None):
+    value = value or _monitor_only_utc_now()
+    return value.astimezone(timezone.utc).date().isoformat()
+
+
+def _monitor_only_load_calendar():
+    """Load the local UTC holiday calendar; parse only when its mtime changes."""
+    global _monitor_only_calendar_cache, _monitor_only_calendar_cache_mtime
+    if not USE_MONITOR_ONLY_REPORTING:
+        return {}
+    try:
+        mtime = os.path.getmtime(MONITOR_ONLY_CALENDAR_FILE)
+        if (
+            _monitor_only_calendar_cache is not None
+            and _monitor_only_calendar_cache_mtime == mtime
+        ):
+            return _monitor_only_calendar_cache
+        with open(MONITOR_ONLY_CALENDAR_FILE, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if payload.get("timezone") != "UTC" or not isinstance(payload.get("dates"), list):
+            raise ValueError("unsupported holiday calendar schema/timezone")
+        calendar = {}
+        for item in payload.get("dates", []):
+            if not isinstance(item, dict):
+                continue
+            date_key = str(item.get("date", ""))
+            try:
+                datetime.strptime(date_key, "%Y-%m-%d")
+            except ValueError:
+                continue
+            calendar[date_key] = dict(item)
+        _monitor_only_calendar_cache = calendar
+        _monitor_only_calendar_cache_mtime = mtime
+        return calendar
+    except FileNotFoundError:
+        return {}
+    except BaseException as exc:
+        _log_state_once(
+            ("monitor_only_calendar_error", str(exc)),
+            f"{Fore.YELLOW}MONITOR_ONLY REPORT | holiday calendar unavailable ({exc}); reporting waits for a valid UTC calendar.{Style.RESET_ALL}"
+        )
+        return {}
+
+
+def _us_market_holiday_session_date(now_utc=None):
+    """Map UTC now to the New-York strategy trading date.
+
+    Before 03:00 New York, the overnight Asian session belongs to the
+    previous New-York trading date. This keeps Thursday-night Asia out of
+    Friday OPEX while still blocking the thin-liquidity Thanksgiving night.
+    """
+    now_utc = now_utc or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    ny_now = now_utc.astimezone(ZoneInfo(US_MARKET_HOLIDAY_TIMEZONE))
+    rollover_hour, rollover_minute = _parse_hhmm(US_MARKET_HOLIDAY_SESSION_ROLLOVER_NY)
+    rollover = datetime_time(rollover_hour, rollover_minute)
+    session_date = ny_now.date()
+    if ny_now.timetz().replace(tzinfo=None) < rollover:
+        session_date -= timedelta(days=1)
+    return session_date
+
+
+_us_holiday_calendar_cache = None
+_us_holiday_calendar_mtime_ns = None
+_us_holiday_calendar_coverage = None
+
+
+def _us_market_holiday_load_calendar():
+    """Strictly load and cache the versioned UTC execution calendar."""
+    global _us_holiday_calendar_cache, _us_holiday_calendar_mtime_ns, _us_holiday_calendar_coverage
+    stat = os.stat(US_MARKET_HOLIDAY_CALENDAR_FILE)
+    if (
+        _us_holiday_calendar_cache is not None
+        and _us_holiday_calendar_mtime_ns == stat.st_mtime_ns
+    ):
+        return _us_holiday_calendar_cache
+    with open(US_MARKET_HOLIDAY_CALENDAR_FILE, "r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if (
+        not isinstance(payload, dict)
+        or payload.get("timezone") != "UTC"
+        or payload.get("calendar_version") != 2
+        or not isinstance(payload.get("dates"), list)
+    ):
+        raise ValueError("unsupported holiday calendar schema; expected calendar_version=2 and timezone=UTC")
+    try:
+        _us_holiday_calendar_coverage = (
+            datetime.strptime(str(payload.get("coverage_start", "")), "%Y-%m-%d").date(),
+            datetime.strptime(str(payload.get("coverage_end", "")), "%Y-%m-%d").date(),
+        )
+    except ValueError as exc:
+        raise ValueError("holiday calendar has invalid/missing coverage_start or coverage_end") from exc
+    if _us_holiday_calendar_coverage[0] > _us_holiday_calendar_coverage[1]:
+        raise ValueError("holiday calendar coverage_start is after coverage_end")
+    calendar = {}
+    for item in payload["dates"]:
+        if not isinstance(item, dict):
+            continue
+        date_key = str(item.get("date", ""))
+        try:
+            datetime.strptime(date_key, "%Y-%m-%d")
+        except ValueError:
+            continue
+        action = str(item.get("action", "")).strip().upper()
+        if action not in {"BLOCK_FULL_DAY", "EARLY_CLOSE", "MONITOR_ONLY"}:
+            raise ValueError(f"unsupported holiday action for {date_key}: {action!r}")
+        calendar[date_key] = dict(item)
+    _us_holiday_calendar_cache = calendar
+    _us_holiday_calendar_mtime_ns = stat.st_mtime_ns
+    return calendar
+
+
+def _us_market_holiday_entry_block(now_utc=None):
+    """Return a reason when the current New-York trading date is restricted.
+
+    Calendar date keys are New-York trading dates. Before the configured 03:00
+    New-York rollover, the overnight Asian session belongs to the previous date.
+    Missing/invalid calendar remains fail-open for trading and is logged clearly.
+    """
+    if not USE_US_MARKET_HOLIDAY_FILTER:
+        return None
+
+    now_utc = now_utc or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_utc = now_utc.astimezone(timezone.utc)
+
+    try:
+        calendar = _us_market_holiday_load_calendar()
+        session_date = _us_market_holiday_session_date(now_utc)
+        date_key = session_date.isoformat()
+        # Never silently treat an out-of-range NY trading date as an ordinary day.
+        coverage_start, coverage_end = _us_holiday_calendar_coverage
+        if not (coverage_start <= session_date <= coverage_end):
+            raise ValueError(
+                f"calendar coverage does not include NY trading date {date_key} "
+                f"({coverage_start} to {coverage_end})"
+            )
+        item = calendar.get(date_key) if isinstance(calendar, dict) else None
+        if item is None:
+            _log_state_once(
+                ("us_holiday_calendar_ready",),
+                f"{Fore.GREEN}US HOLIDAY FILTER | no restriction | NY trading date={date_key} | "
+                f"Broker chart now={_broker_chart_time_text(now_utc, include_timezone=True)}.{Style.RESET_ALL}"
+            )
+            _clear_state_log(("us_holiday_calendar_unavailable",))
+            return None
+
+        action = str(item.get("action", "")).strip().upper()
+        name = str(item.get("name") or item.get("event") or action).strip()
+        if action == "MONITOR_ONLY":
+            _log_state_once(
+                ("us_holiday_monitor_only", date_key, name),
+                f"{Fore.CYAN}US HOLIDAY FILTER | MONITOR_ONLY | {name} | NY trading date={date_key} | trading remains enabled.{Style.RESET_ALL}"
+            )
+            _clear_state_log(("us_holiday_block_active",))
+            return None
+
+        if action == "BLOCK_FULL_DAY":
+            reason = f"US market holiday: {name} (BLOCK_FULL_DAY, NY trading date {date_key})"
+        elif action == "EARLY_CLOSE":
+            cutoff_text = str(item.get("cutoff_time_utc") or US_MARKET_EARLY_CLOSE_DEFAULT_UTC).strip()
+            try:
+                cutoff = datetime.strptime(cutoff_text, "%H:%M").time()
+            except ValueError:
+                raise ValueError(f"invalid cutoff_time_utc for {date_key}: {cutoff_text!r}")
+            if now_utc.time().replace(tzinfo=None) < cutoff:
+                _log_state_once(
+                    ("us_holiday_early_close_before", date_key, cutoff_text),
+                    f"{Fore.YELLOW}US HOLIDAY FILTER | EARLY_CLOSE | {name} | entries allowed until "
+                    f"{_broker_chart_time_text(datetime.combine(now_utc.date(), cutoff).replace(tzinfo=timezone.utc), include_timezone=True)} (broker chart time).{Style.RESET_ALL}"
+                )
+                _clear_state_log(("us_holiday_block_active",))
+                return None
+            reason = f"US market holiday: {name} (EARLY_CLOSE cutoff reached; NY trading date {date_key})"
+        else:
+            raise ValueError(f"unknown holiday action for {date_key}: {action!r}")
+
+        _clear_state_log(("us_holiday_early_close_before", date_key, str(item.get("cutoff_time_utc") or US_MARKET_EARLY_CLOSE_DEFAULT_UTC)))
+        _log_state_once(
+            ("us_holiday_block_active", date_key, action, name),
+            f"{Fore.RED}US HOLIDAY FILTER ACTIVE | {reason} -> new entries blocked; pending orders will be cancelled; open positions remain untouched.{Style.RESET_ALL}"
+        )
+        return reason
+
+    except FileNotFoundError as exc:
+        _log_state_once(
+            ("us_holiday_calendar_unavailable",),
+            f"{Fore.YELLOW}US HOLIDAY FILTER | calendar unavailable ({exc}); trading continues without holiday protection.{Style.RESET_ALL}"
+        )
+        return None
+    except BaseException as exc:
+        _log_state_once(
+            ("us_holiday_calendar_unavailable",),
+            f"{Fore.RED}US HOLIDAY FILTER | calendar invalid/unreadable ({type(exc).__name__}: {exc}); trading continues without holiday protection.{Style.RESET_ALL}"
+        )
+        return None
+
+
+def _us_holiday_cancel_pending_orders(symbol):
+    """Cancel all live pending orders owned by this SP2L instance's magics."""
+    if not USE_US_MARKET_HOLIDAY_FILTER:
+        return
+    try:
+        orders = mt5.orders_get(symbol=symbol)
+    except BaseException as exc:
+        _log_state_once(
+            ("us_holiday_orders_query_error", symbol),
+            f"{Fore.RED}US HOLIDAY FILTER | pending-order query failed for {symbol}: {exc}{Style.RESET_ALL}"
+        )
+        return
+
+    if orders is None:
+        error = mt5.last_error()
+        _log_state_once(
+            ("us_holiday_orders_query_error", symbol),
+            f"{Fore.RED}US HOLIDAY FILTER | pending-order query unavailable for {symbol}: {error}{Style.RESET_ALL}"
+        )
+        return
+
+    _clear_state_log(("us_holiday_orders_query_error", symbol))
+    own_magics = set(int(x) for x in US_MARKET_HOLIDAY_MAGICS)
+    for order in orders:
+        if int(getattr(order, "magic", -1)) not in own_magics:
+            continue
+        ticket = int(order.ticket)
+        try:
+            result = mt5.order_send({
+                "action": mt5.TRADE_ACTION_REMOVE,
+                "order": ticket,
+                "symbol": order.symbol,
+            })
+            if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
+                _log_state_once(
+                    ("us_holiday_order_cancelled", ticket),
+                    f"{Fore.YELLOW}US HOLIDAY FILTER | pending order cancelled | ticket={ticket} | magic={order.magic}{Style.RESET_ALL}"
+                )
+            else:
+                retcode = getattr(result, "retcode", None) if result is not None else None
+                comment = getattr(result, "comment", "") if result is not None else mt5.last_error()
+                _log_state_once(
+                    ("us_holiday_order_cancel_failed", ticket, retcode, str(comment)),
+                    f"{Fore.RED}US HOLIDAY FILTER | pending-order cancellation failed | ticket={ticket} | retcode={retcode} | {comment}{Style.RESET_ALL}"
+                )
+        except BaseException as exc:
+            _log_state_once(
+                ("us_holiday_order_cancel_exception", ticket),
+                f"{Fore.RED}US HOLIDAY FILTER | exception cancelling pending order {ticket}: {exc}{Style.RESET_ALL}"
+            )
+
+
+def _monitor_only_atomic_save():
+    """Atomically replace this MAGIC's report file; leave old file on failure."""
+    destination = Path(MONITOR_ONLY_REPORT_FILE)
+    destination.parent.mkdir(parents=False, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=destination.name + ".",
+            suffix=".tmp",
+            dir=str(destination.parent),
+            delete=False,
+        ) as handle:
+            temp_path = handle.name
+            json.dump(_monitor_only_store, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, destination)
+        return True
+    except BaseException as exc:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        print(
+            f"{Fore.RED}MONITOR_ONLY REPORT | save failed for MAGIC {MAGIC}: {exc}{Style.RESET_ALL}"
+        )
+        return False
+
+
+def _monitor_only_load_store():
+    """Restore the previous checkpoint and daily reports for this MAGIC only."""
+    global _monitor_only_store
+    if not USE_MONITOR_ONLY_REPORTING:
+        return False
+    try:
+        with open(MONITOR_ONLY_REPORT_FILE, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if (
+            int(payload.get("magic", -1)) != int(MAGIC)
+            or str(payload.get("symbol", "")) != str(SYMBOL)
+            or not isinstance(payload.get("daily_reports", {}), dict)
+        ):
+            raise ValueError("report file belongs to a different MAGIC/symbol or has an invalid structure")
+        _monitor_only_store = {
+            "schema_version": 1,
+            "magic": int(MAGIC),
+            "symbol": SYMBOL,
+            "timezone": "UTC",
+            "daily_reports": payload.get("daily_reports", {}),
+            "checkpoint": payload.get("checkpoint"),
+        }
+        return True
+    except FileNotFoundError:
+        return False
+    except BaseException as exc:
+        print(
+            f"{Fore.YELLOW}MONITOR_ONLY REPORT | existing file could not be restored ({exc}); MT5 history will be used to rebuild available trade statistics.{Style.RESET_ALL}"
+        )
+        return False
+
+
+def _monitor_only_day_bounds(date_text):
+    day_start = datetime.strptime(date_text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return day_start, day_start + timedelta(days=1)
+
+
+def _monitor_only_safe_float(value, default=0.0):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _monitor_only_position_history(date_text):
+    """Rebuild completed/open position stats from MT5 deals, deduplicated by position_id."""
+    day_start, _day_end = _monitor_only_day_bounds(date_text)
+    now_utc = _monitor_only_utc_now()
+    if now_utc <= day_start:
+        return [], [], 0, None
+
+    deals = mt5.history_deals_get(day_start, now_utc + timedelta(seconds=2))
+    if deals is None:
+        raise RuntimeError(f"MT5 deal history unavailable: {mt5.last_error()}")
+
+    target_magics = set(int(x) for x in MONITOR_ONLY_HISTORY_MAGICS)
+    by_position = {}
+    for deal in deals:
+        if str(getattr(deal, "symbol", "")) != str(SYMBOL):
+            continue
+        position_id = int(getattr(deal, "position_id", 0) or 0)
+        if position_id <= 0:
+            continue
+        by_position.setdefault(position_id, []).append(deal)
+
+    # History orders are used only to estimate initial cash risk for R multiples.
+    # The report remains valid if a broker does not return the corresponding order.
+    try:
+        orders = mt5.history_orders_get(
+            max(datetime(2000, 1, 1, tzinfo=timezone.utc), day_start - timedelta(days=30)),
+            now_utc + timedelta(seconds=2),
+        )
+    except BaseException:
+        orders = None
+    orders_by_ticket = {
+        int(getattr(order, "ticket", 0) or 0): order
+        for order in (orders or [])
+        if int(getattr(order, "ticket", 0) or 0) > 0
+    }
+
+    positions_state_known = True
+    try:
+        live_positions = mt5.positions_get(symbol=SYMBOL)
+        positions_state_known = live_positions is not None
+        live_position_ids = {
+            int(getattr(position, "identifier", 0) or getattr(position, "ticket", 0) or 0)
+            for position in (live_positions or [])
+        }
+    except BaseException:
+        positions_state_known = False
+        live_position_ids = set()
+
+    entry_in = getattr(mt5, "DEAL_ENTRY_IN", 0)
+    entry_out = getattr(mt5, "DEAL_ENTRY_OUT", 1)
+    entry_out_by = getattr(mt5, "DEAL_ENTRY_OUT_BY", 3)
+    entry_inout = getattr(mt5, "DEAL_ENTRY_INOUT", 2)
+    buy_type = getattr(mt5, "DEAL_TYPE_BUY", 0)
+    sell_type = getattr(mt5, "DEAL_TYPE_SELL", 1)
+
+    position_rows = []
+    open_position_ids = []
+    last_ticket = None
+    relevant_deal_count = 0
+
+    for position_id, group in by_position.items():
+        group.sort(key=lambda item: (int(getattr(item, "time", 0) or 0), int(getattr(item, "ticket", 0) or 0)))
+        entry_deals = [d for d in group if int(getattr(d, "entry", -1)) == entry_in]
+        if not entry_deals:
+            continue
+        # Attribute the whole position to its opening day, not its closing day.
+        first_entry = entry_deals[0]
+        first_entry_time = datetime.fromtimestamp(
+            int(getattr(first_entry, "time", 0) or 0), timezone.utc
+        )
+        if first_entry_time.date().isoformat() != date_text:
+            continue
+        if not any(int(getattr(d, "magic", -1)) in target_magics for d in group):
+            continue
+        relevant_deal_count += len(group)
+
+        total_entry_volume = sum(_monitor_only_safe_float(getattr(d, "volume", 0.0)) for d in entry_deals)
+        exit_deals = [
+            d for d in group
+            if int(getattr(d, "entry", -1)) in (entry_out, entry_out_by, entry_inout)
+        ]
+        total_exit_volume = sum(_monitor_only_safe_float(getattr(d, "volume", 0.0)) for d in exit_deals)
+        remaining_volume = total_entry_volume - total_exit_volume
+        is_open = position_id in live_position_ids or remaining_volume > 1e-8
+        if is_open:
+            open_position_ids.append(position_id)
+
+        net_profit = sum(
+            _monitor_only_safe_float(getattr(d, "profit", 0.0))
+            + _monitor_only_safe_float(getattr(d, "commission", 0.0))
+            + _monitor_only_safe_float(getattr(d, "swap", 0.0))
+            + _monitor_only_safe_float(getattr(d, "fee", 0.0))
+            for d in group
+        )
+
+        direction = "BUY" if int(getattr(first_entry, "type", -1)) == buy_type else (
+            "SELL" if int(getattr(first_entry, "type", -1)) == sell_type else "UNKNOWN"
+        )
+        risk_cash = 0.0
+        for entry_deal in entry_deals:
+            order = orders_by_ticket.get(int(getattr(entry_deal, "order", 0) or 0))
+            stop_loss = _monitor_only_safe_float(getattr(order, "sl", 0.0)) if order else 0.0
+            entry_price = _monitor_only_safe_float(getattr(entry_deal, "price", 0.0))
+            volume = _monitor_only_safe_float(getattr(entry_deal, "volume", 0.0))
+            if stop_loss <= 0 or entry_price <= 0 or volume <= 0:
+                continue
+            order_type = getattr(mt5, "ORDER_TYPE_BUY", 0) if direction == "BUY" else getattr(mt5, "ORDER_TYPE_SELL", 1)
+            try:
+                risk_value = mt5.order_calc_profit(
+                    order_type, SYMBOL, volume, entry_price, stop_loss
+                )
+                if risk_value is not None:
+                    risk_cash += abs(float(risk_value))
+            except BaseException:
+                pass
+
+        close_time = None
+        if exit_deals:
+            close_time = datetime.fromtimestamp(
+                int(getattr(exit_deals[-1], "time", 0) or 0), timezone.utc
+            ).isoformat()
+
+        ticket_values = [int(getattr(d, "ticket", 0) or 0) for d in group]
+        ticket_values = [x for x in ticket_values if x > 0]
+        if ticket_values:
+            candidate = max(ticket_values)
+            last_ticket = candidate if last_ticket is None else max(last_ticket, candidate)
+
+        position_rows.append({
+            "position_id": int(position_id),
+            "direction": direction,
+            "opened_at_utc": first_entry_time.isoformat(),
+            "closed_at_utc": close_time,
+            "status": "OPEN" if is_open else ("CLOSED" if exit_deals else "UNKNOWN"),
+            "volume_opened": round(total_entry_volume, 4),
+            "net_profit": round(net_profit, 2),
+            "risk_cash_estimate": round(risk_cash, 2) if risk_cash > 0 else None,
+            "R": round(net_profit / risk_cash, 4) if risk_cash > 0 and not is_open else None,
+            "deal_count": len(group),
+        })
+
+    return position_rows, open_position_ids, relevant_deal_count, last_ticket, positions_state_known
+
+
+def _monitor_only_market_metrics(date_text):
+    """Rebuild ATR, spread, spike and valid FVG/setup counts from historical M1 bars."""
+    day_start, day_end = _monitor_only_day_bounds(date_text)
+    now_utc = _monitor_only_utc_now()
+    if now_utc <= day_start:
+        return {}
+    broker_offset = Meta.GetBrokerOffsetSeconds() if Meta.IsBrokerOffsetDetected() else 0
+    rates = mt5.copy_rates_range(
+        SYMBOL,
+        TIMEFRAME,
+        day_start - timedelta(minutes=5) + timedelta(seconds=broker_offset),
+        min(day_end, now_utc) + timedelta(seconds=broker_offset),
+    )
+    if rates is None or len(rates) == 0:
+        return {"market_data_available": False}
+
+    frame = pd.DataFrame(rates)
+    if not {"time", "open", "high", "low", "close"}.issubset(frame.columns):
+        return {"market_data_available": False}
+    frame["time_utc"] = pd.to_datetime(
+        frame["time"] - broker_offset, unit="s", utc=True
+    )
+    frame.sort_values("time_utc", inplace=True)
+    frame.drop_duplicates(subset=["time_utc"], keep="last", inplace=True)
+    # Exclude the currently-forming M1 candle so repeated intrabar updates
+    # cannot inflate spike/FVG counts.
+    frame = frame[frame["time_utc"] + pd.Timedelta(minutes=1) <= pd.Timestamp(now_utc)]
+    if frame.empty:
+        return {"market_data_available": False}
+
+    high = pd.to_numeric(frame["high"], errors="coerce")
+    low = pd.to_numeric(frame["low"], errors="coerce")
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    previous_close = close.shift(1)
+    true_range = pd.concat(
+        [(high - low).abs(), (high - previous_close).abs(), (low - previous_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr14 = true_range.rolling(14, min_periods=14).mean()
+    day_mask = (frame["time_utc"] >= pd.Timestamp(day_start)) & (frame["time_utc"] < pd.Timestamp(day_end))
+    atr_values = atr14[day_mask].dropna()
+
+    spread_values = pd.to_numeric(frame.loc[day_mask, "spread"], errors="coerce").dropna() if "spread" in frame.columns else pd.Series(dtype=float)
+
+    ohlc = frame.set_index("time_utc")[["open", "high", "low", "close"]].copy()
+    ohlc = ohlc.apply(pd.to_numeric, errors="coerce").dropna()
+    bodies = (ohlc["close"] - ohlc["open"]).abs()
+    spike_count = 0
+    valid_buy = 0
+    valid_sell = 0
+    index_values = list(ohlc.index)
+    for i in range(4, len(ohlc)):
+        candidate_time = index_values[i]
+        if candidate_time < pd.Timestamp(day_start) or candidate_time >= pd.Timestamp(day_end):
+            continue
+        spike_index = i - 2
+        spike_time = index_values[spike_index]
+        spike_body = float(bodies.iloc[spike_index])
+        before_body = float(bodies.iloc[spike_index - 1])
+        after_body = float(bodies.iloc[spike_index + 1])
+        if (
+            spike_time >= pd.Timestamp(day_start)
+            and spike_time < pd.Timestamp(day_end)
+            and spike_body > SPIKE_CANDLE_SIZE * before_body
+            and spike_body > SPIKE_CANDLE_SIZE * after_body
+        ):
+            spike_count += 1
+        window = ohlc.iloc[i - 4:i + 1]
+        try:
+            if bool(detect_buy_setup(window)):
+                valid_buy += 1
+            if bool(detect_sell_setup(window)):
+                valid_sell += 1
+        except BaseException:
+            continue
+
+    return {
+        "market_data_available": True,
+        "avg_atr_14_price": round(float(atr_values.mean()), DIGITS) if not atr_values.empty else None,
+        "avg_spread_points": round(float(spread_values.mean()), 2) if not spread_values.empty else None,
+        "max_spread_points": round(float(spread_values.max()), 2) if not spread_values.empty else None,
+        "spike_candles": int(spike_count),
+        "valid_buy_fvg_setups": int(valid_buy),
+        "valid_sell_fvg_setups": int(valid_sell),
+    }
+
+
+def _monitor_only_build_report(date_text, event_info=None):
+    positions, open_ids, deal_count, last_ticket, positions_state_known = _monitor_only_position_history(date_text)
+    closed = [row for row in positions if row["status"] == "CLOSED"]
+    buy_rows = [row for row in closed if row["direction"] == "BUY"]
+    sell_rows = [row for row in closed if row["direction"] == "SELL"]
+
+    def aggregate(rows):
+        profits = [float(row["net_profit"]) for row in rows]
+        gross_profit = sum(x for x in profits if x > 0)
+        gross_loss = abs(sum(x for x in profits if x < 0))
+        wins = sum(1 for x in profits if x > 0)
+        losses = sum(1 for x in profits if x < 0)
+        r_values = [float(row["R"]) for row in rows if row.get("R") is not None]
+        return {
+            "trades": len(rows),
+            "wins": wins,
+            "losses": losses,
+            "breakeven": len(rows) - wins - losses,
+            "win_rate_pct": round(100.0 * wins / len(rows), 2) if rows else None,
+            "net_profit": round(sum(profits), 2),
+            "profit_factor": round(gross_profit / gross_loss, 4) if gross_loss > 0 else (None if gross_profit == 0 else "INF"),
+            "net_R": round(sum(r_values), 4) if r_values else None,
+            "avg_R": round(sum(r_values) / len(r_values), 4) if r_values else None,
+            "R_calculated_trades": len(r_values),
+        }
+
+    event_info = event_info or _monitor_only_load_calendar().get(date_text, {})
+    market_metrics = _monitor_only_market_metrics(date_text)
+    is_open = bool(open_ids) or not positions_state_known
+    report = {
+        "date_utc": date_text,
+        "event_name": event_info.get("name", "MONITOR_ONLY"),
+        "categories": event_info.get("categories", []),
+        "action": "MONITOR_ONLY",
+        "status": "PROVISIONAL" if is_open else "FINAL",
+        "updated_at_utc": _monitor_only_utc_now().isoformat(),
+        "symbol": SYMBOL,
+        "magic": int(MAGIC),
+        "included_magics": list(MONITOR_ONLY_HISTORY_MAGICS),
+        "trade_statistics": {
+            "all": aggregate(closed),
+            "buy": aggregate(buy_rows),
+            "sell": aggregate(sell_rows),
+            "open_positions": len(open_ids) if positions_state_known else None,
+            "open_position_state_known": bool(positions_state_known),
+            "open_position_ids": sorted(int(x) for x in open_ids),
+            "positions_seen": len(positions),
+            "deals_read": int(deal_count),
+            "positions": positions,
+        },
+        "market_statistics": market_metrics,
+        "last_deal_ticket": last_ticket,
+    }
+    return report
+
+
+def _monitor_only_refresh_pending_reports():
+    """Reconcile previously checkpointed/provisional dates against current MT5 history."""
+    changed = False
+    reports = _monitor_only_store.get("daily_reports", {})
+    for date_text, old_report in list(reports.items()):
+        if not isinstance(old_report, dict) or old_report.get("status") == "FINAL":
+            continue
+        try:
+            rebuilt = _monitor_only_build_report(date_text, {
+                "name": old_report.get("event_name", "MONITOR_ONLY"),
+                "categories": old_report.get("categories", []),
+            })
+            reports[date_text] = rebuilt
+            changed = True
+        except BaseException as exc:
+            print(
+                f"{Fore.YELLOW}MONITOR_ONLY REPORT | could not reconcile {date_text}: {exc}{Style.RESET_ALL}"
+            )
+    return changed
+
+
+def _monitor_only_save_checkpoint(reason):
+    """Create a fresh MT5-backed snapshot and atomically persist it on shutdown."""
+    if not USE_MONITOR_ONLY_REPORTING:
+        return False
+    now_utc = _monitor_only_utc_now()
+    date_text = _monitor_only_date_text(now_utc)
+    event_info = _monitor_only_load_calendar().get(date_text)
+    changed = _monitor_only_refresh_pending_reports()
+    current_report = None
+    if event_info and str(event_info.get("action", "")).upper() == "MONITOR_ONLY":
+        current_report = _monitor_only_build_report(date_text, event_info)
+        # A Ctrl+C checkpoint is intentionally not called FINAL; a later restart
+        # re-reads MT5 history and reconciles any deal/position changes.
+        if current_report.get("status") == "FINAL":
+            current_report["status"] = "CHECKPOINT"
+        _monitor_only_store["daily_reports"][date_text] = current_report
+        changed = True
+    _monitor_only_store["checkpoint"] = {
+        "date_utc": date_text if current_report else None,
+        "saved_at_utc": now_utc.isoformat(),
+        "reason": str(reason),
+        "last_deal_ticket": current_report.get("last_deal_ticket") if current_report else None,
+        "snapshot": current_report,
+    }
+    if changed or current_report is not None:
+        if _monitor_only_atomic_save():
+            return True
+    return False
+
+
+def _monitor_only_initialize():
+    """Restore checkpoint at startup and reconcile any unfinished report."""
+    if not USE_MONITOR_ONLY_REPORTING:
+        return
+    restored = _monitor_only_load_store()
+    today = _monitor_only_date_text()
+    checkpoint = _monitor_only_store.get("checkpoint") or {}
+    if restored and checkpoint.get("date_utc") == today:
+        print(
+            f"{Fore.CYAN}MONITOR_ONLY REPORT | checkpoint restored for MAGIC {MAGIC}; reconciling with MT5 history...{Style.RESET_ALL}"
+        )
+    try:
+        changed = _monitor_only_refresh_pending_reports()
+        event_info = _monitor_only_load_calendar().get(today)
+        if event_info and str(event_info.get("action", "")).upper() == "MONITOR_ONLY":
+            report = _monitor_only_build_report(today, event_info)
+            _monitor_only_store["daily_reports"][today] = report
+            changed = True
+            if restored and checkpoint.get("date_utc") == today:
+                print(
+                    f"{Fore.GREEN}MONITOR_ONLY REPORT | resumed for {today} | closed trades:{report['trade_statistics']['all']['trades']} | open positions:{report['trade_statistics']['open_positions']}{Style.RESET_ALL}"
+                )
+        if changed:
+            _monitor_only_store["checkpoint"] = {
+                "date_utc": today if event_info and str(event_info.get("action", "")).upper() == "MONITOR_ONLY" else checkpoint.get("date_utc"),
+                "saved_at_utc": _monitor_only_utc_now().isoformat(),
+                "reason": "STARTUP_RECONCILIATION",
+                "last_deal_ticket": _monitor_only_store["daily_reports"].get(today, {}).get("last_deal_ticket"),
+                "snapshot": _monitor_only_store["daily_reports"].get(today),
+            }
+            _monitor_only_atomic_save()
+    except BaseException as exc:
+        print(
+            f"{Fore.YELLOW}MONITOR_ONLY REPORT | startup reconciliation deferred: {exc}{Style.RESET_ALL}"
+        )
+
+
+def _monitor_only_daily_update_if_due():
+    """At 23:55 UTC, update today's monitor report and reconcile older open trades."""
+    global _monitor_only_last_daily_save, _monitor_only_last_save_attempt_monotonic
+    if not USE_MONITOR_ONLY_REPORTING:
+        return
+    now_utc = _monitor_only_utc_now()
+    date_text = _monitor_only_date_text(now_utc)
+    try:
+        cutoff_hour, cutoff_minute = _parse_hhmm(MONITOR_ONLY_DAILY_SAVE_UTC)
+    except ValueError:
+        cutoff_hour, cutoff_minute = 23, 55
+    if (now_utc.hour, now_utc.minute) < (cutoff_hour, cutoff_minute):
+        return
+    if _monitor_only_last_daily_save == date_text:
+        return
+    if time_module.monotonic() - _monitor_only_last_save_attempt_monotonic < 60.0:
+        return
+    _monitor_only_last_save_attempt_monotonic = time_module.monotonic()
+
+    event_info = _monitor_only_load_calendar().get(date_text)
+    is_monitor_day = bool(
+        event_info and str(event_info.get("action", "")).upper() == "MONITOR_ONLY"
+    )
+    try:
+        changed = _monitor_only_refresh_pending_reports()
+        report = None
+        if is_monitor_day:
+            report = _monitor_only_build_report(date_text, event_info)
+            _monitor_only_store["daily_reports"][date_text] = report
+            changed = True
+
+        if changed:
+            _monitor_only_store["checkpoint"] = {
+                "date_utc": date_text if report else None,
+                "saved_at_utc": now_utc.isoformat(),
+                "reason": "DAILY_2355_UTC",
+                "last_deal_ticket": report.get("last_deal_ticket") if report else None,
+                "snapshot": report,
+            }
+            if _monitor_only_atomic_save():
+                _monitor_only_last_daily_save = date_text
+                if report:
+                    print(
+                        f"{Fore.GREEN}MONITOR_ONLY REPORT | saved {date_text} | MAGIC {MAGIC} | trades:{report['trade_statistics']['all']['trades']} | status:{report['status']}{Style.RESET_ALL}"
+                    )
+                else:
+                    print(
+                        f"{Fore.GREEN}MONITOR_ONLY REPORT | pending report(s) reconciled | MAGIC {MAGIC}{Style.RESET_ALL}"
+                    )
+        else:
+            _monitor_only_last_daily_save = date_text
+    except BaseException as exc:
+        print(
+            f"{Fore.YELLOW}MONITOR_ONLY REPORT | daily update failed for {date_text}: {exc}{Style.RESET_ALL}"
+        )
+
 
 
 # ============================================================
@@ -4165,26 +5705,43 @@ news_state = {
     "block_end": "",
     "updated_at": "",
     "source": "",
-    "error": ""
+    "error": "",
+    "_force_reload": False
 }
 last_news_event_id = None
 last_news_active = False
 last_news_spike_log_key = None
 last_news_status_available = None
 last_news_unavailable_log_time = None
+last_news_read_error = None
 # Local news JSON is inspected at most once per minute.
 last_news_file_check_time = 0.0
+
+# Try detecting the broker offset from the actual strategy symbol (XAUUSD).
+# If its market is closed, the 3-second MT5 health check retries silently.
+_broker_time_symbol = SYMBOL
+Meta.InitializeBrokerTimeOffset(_broker_time_symbol)
+BROKER_CHART_TZ = Meta.GetBrokerTimezone()
+
 
 # Entry-filter status is logged once when a block period begins.
 # The reason is reset as soon as entries become allowed again.
 last_entry_filter_log_reason = None
 
-# Initial SR and Market Status feed checks happen once at startup, before
-# waiting for a trade setup and independently of the internet check.
+# Initial SR and Market Status feed checks happen once at startup,
+# independently of MT5 connection/tick health polling.
 monitor_sr_status(force=True)
 monitor_market_status(force=True)
+_monitor_only_initialize()
+if USE_US_MARKET_HOLIDAY_FILTER:
+    _us_market_holiday_entry_block()
 
 while True:
+
+    if _shutdown_requested:
+        break
+
+    _monitor_only_daily_update_if_due()
 
     loop_start_time = time_module.perf_counter()
 
@@ -4193,1078 +5750,1277 @@ while True:
     monitor_sr_status()
     monitor_market_status()
 
-    if internet() is True:
+    # Check broker connection / tick health every 3 seconds, not every 0.5-second
+    # strategy poll. The strategy loop and lightweight candle refresh remain 0.5s.
+    _connection_ok, _tick_ok, _tick_age = check_mt5_health(
+        next(iter(symbols_list.values()))[0]
+    )
+    if not _connection_ok:
+        # Preserve the original compact connection indicator: one '@' per
+        # 0.5-second loop, printed continuously without adding new lines.
+        print("@", end="", flush=True)
+        _connection_was_unavailable = True
+        elapsed = time_module.perf_counter() - loop_start_time
+        remaining = LOOP_SECONDS - elapsed
+        if remaining > 0:
+            time_module.sleep(remaining)
+        continue
+    if _connection_was_unavailable:
+        print()
+        print(f"{Fore.GREEN}MT5 CONNECTION RESTORED{Style.RESET_ALL}")
+        _connection_was_unavailable = False
 
-        for asset in symbols_list.keys():
-
-            symbol = symbols_list[asset][0]
-            lot = symbols_list[asset][1]
-
-            # =================================================
-            # NEWS STATUS
-            # =================================================
-            news_changed = False
-            now_wall_time = time_module.time()
-            if (
-                USE_NEWS_FILTER
-                and NEWS_CHECK_EVERY_LOOP
-                and (
-                    last_news_file_check_time == 0.0
-                    or now_wall_time - last_news_file_check_time >= NEWS_FILE_CHECK_INTERVAL_SECONDS
-                )
-            ):
-                news_state, news_changed, _news_available = read_news_status(
-                    NEWS_STATUS_FILE,
-                    news_state
-                )
-                last_news_file_check_time = now_wall_time
-
-            news_available = (
-                USE_NEWS_FILTER
-                and bool(news_state.get("_available", False))
-            )
-
-            if USE_NEWS_FILTER:
-                now_log = time_module.time()
-                if not news_available:
-                    reason = str(news_state.get("error", "unavailable"))
-                    should_log = last_news_status_available is not False
-                    if should_log:
-                        print(
-                            f"{Fore.RED}NEWS FILTER | "
-                            f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | "
-                            f"status unavailable ({reason}) -> trading continues."
-                            f"{Style.RESET_ALL}"
-                        )
-                        last_news_unavailable_log_time = now_log
-                elif last_news_status_available is not True:
-                    print(
-                        f"{Fore.GREEN}NEWS FILTER | "
-                        f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | "
-                        f"news feed connected; receiving news status."
-                        f"{Style.RESET_ALL}"
-                    )
-                last_news_status_available = news_available
-
-            news_high_impact = (
-                news_available
-                and bool(news_state.get("high_impact", False))
-            )
-
-            news_active = (
-                news_high_impact
-                and BLOCK_NEW_ENTRIES_ON_NEWS
-            )
-
-            if news_high_impact and (not last_news_active or news_changed):
-                # Some news feeds omit event_id. Use a stable fallback key so
-                # the activation handler still runs once for that event.
-                current_event_id = news_state.get("event_id")
-                if current_event_id in (None, ""):
-                    current_event_id = (
-                        news_state.get("event"),
-                        news_state.get("currency"),
-                        news_state.get("event_time_broker"),
-                        news_state.get("block_start"),
-                        news_state.get("block_end"),
-                    )
-
-                if current_event_id != last_news_event_id:
-                    handle_news_activation(symbol, news_state)
-                    last_news_event_id = current_event_id
-
-                # A setup that existed before the news must not survive the
-                # news window. It will have to be detected again afterwards.
-                # IMPORTANT: do not reset `status` here. It represents the
-                # live position state; resetting it before MT5 confirms the
-                # position is closed suppresses close detection and can leave
-                # an open position looking "abnormal" to the strategy.
-                pending_setup = None
-                second_setup = None
-                second_pullback_touched = False
-                second_order_placed = False
-                buy = False
-                sell = False
-
-            if (
-                news_available
-                and not news_active
-                and last_news_active
-            ):
-                print()
-                print(
-                    f"{Fore.GREEN}NEWS FILTER | {_news_log_time()} | "
-                    f"HIGH-IMPACT WINDOW ENDED -> NEW ENTRIES ENABLED"
-                    f"{Style.RESET_ALL}"
-                )
-                print("Event :", news_state.get("event", ""))
-                print("Until :", news_state.get("block_end", ""))
-
-            last_news_active = news_active
-
-            selected = mt5.symbol_select(
-                symbol
-            )
-
-            if not selected:
-
+    # Update the tick warning state only after a new throttled health check;
+    # the strategy loop itself runs faster (0.5s) and must not count as a
+    # separate recovery confirmation.
+    if _mt5_health_check_generation != _mt5_tick_last_processed_generation:
+        _mt5_tick_last_processed_generation = _mt5_health_check_generation
+        if not _tick_ok:
+            _mt5_tick_consecutive_healthy_checks = 0
+            if not _mt5_tick_unhealthy_logged:
                 _log_state_once(
-                    ("symbol_select_failed", symbol),
-                    f"\nERROR - Failed to select '{symbol}' in MetaTrader 5 "
-                    f"with error : {mt5.last_error()}"
-                )
-                continue
-
-            _clear_state_log(("symbol_select_failed", symbol))
-
-            # =================================================
-            # CHECK EXISTING POSITION
-            # =================================================
-
-            position_exists, row = get_trade_state(
-                symbol
-            )
-
-            # A failed MT5 position query is UNKNOWN, not a closed position.
-            # Skip this cycle so no close message, duplicate entry, or abnormal
-            # position handling can be triggered by a transient API failure.
-            if position_exists is None:
-                elapsed = time_module.perf_counter() - loop_start_time
-                remaining = LOOP_SECONDS - elapsed
-                if remaining > 0:
-                    time_module.sleep(remaining)
-                continue
-
-            # -------------------------------------------------
-            # Trade duration management
-            # -------------------------------------------------
-            # This runs on the live Entry-1 position before the normal close/fill
-            # state handling. It never opens a trade and never changes setup
-            # lifecycle state. The actual SL/TP/close requests are routed through
-            # Meta.run so the central execution path remains the single order gateway.
-            if position_exists and status and USE_TRADE_DURATION_MANAGEMENT:
-                duration_result = manage_trade_duration(
-                    symbol, row, lot, magic=MAGIC,
-                    current_candle_time=current_candle_time
-                )
-                if duration_result == "CLOSED":
-                    # Do not immediately manufacture a closed state. The next
-                    # poll will confirm MT5 no longer has the position and the
-                    # existing Strategy Position closed handler will run normally.
-                    pass
-                elif duration_result is None:
-                    # A failed management request is retried on the next poll.
-                    pass
-
-            # -------------------------------------------------
-            # Stop loss / position closed
-            # -------------------------------------------------
-
-            if not position_exists and status:
-
-                # Clear per-ticket duration state only after MT5 confirms the
-                # position is gone, so a later trade starts with a fresh baseline.
-                duration_stage1_tickets.clear()
-                duration_stage2_tickets.clear()
-                duration_initial_prices.clear()
-                duration_tracking_start_candles.clear()
-
-                status = False
-                buy = False
-                sell = False
-                pending_setup = None
-
-                if USE_SECOND_ENTRY:
-                    (
-                        _second_position_exists,
-                        _second_row,
-                        _second_pending_exists,
-                        _second_pending_row
-                    ) = get_second_trade_state(symbol)
-
-                    if (
-                        _second_pending_exists
-                        and
-                        not _second_position_exists
-                    ):
-                        cancel_second_pending_order(
-                            symbol,
-                            _second_pending_row
-                        )
-
-                    if not _second_position_exists:
-                        second_setup = None
-                        second_status = False
-                        second_order_placed = False
-                        second_pullback_touched = False
-
-                print(
-                    f"Strategy "
-                    f"{Fore.YELLOW}"
-                    f"Position closed / SL or TP hit!"
+                    ("mt5_tick_unhealthy",),
+                    f"{Fore.YELLOW}MT5 TICK UNHEALTHY | "
+                    f"tick_age={_tick_age if _tick_age is not None else 'N/A'}s | "
+                    f"{_mt5_last_health_error or 'tick missing, invalid, or stale'} | "
+                    f"setup scanning remains active; automatic recovery waits for a fresh/advancing tick"
                     f"{Style.RESET_ALL}"
                 )
+                _mt5_tick_unhealthy_logged = True
+        elif _mt5_tick_unhealthy_logged:
+            _mt5_tick_consecutive_healthy_checks += 1
+            if _mt5_tick_consecutive_healthy_checks >= MT5_TICK_RECOVERY_CONFIRM_CHECKS:
+                _clear_state_log(("mt5_tick_unhealthy",))
+                _mt5_tick_unhealthy_logged = False
+                _mt5_tick_consecutive_healthy_checks = 0
+                print(f"{Fore.GREEN}MT5 TICK RECOVERED | fresh tick confirmed on "
+                      f"{MT5_TICK_RECOVERY_CONFIRM_CHECKS} consecutive health checks.{Style.RESET_ALL}")
 
-            # -------------------------------------------------
-            # Abnormal open position
-            # -------------------------------------------------
+    for asset in symbols_list.keys():
 
-            elif position_exists and not status:
+        symbol = symbols_list[asset][0]
+        lot = symbols_list[asset][1]
 
-                # A limit order is allowed to remain pending. Once MT5 fills
-                # it, the pending order disappears and a real position exists.
-                # Promote that fill to the normal SP2L position state instead
-                # of treating it as an abnormal/manual position.
-                if (
-                    LIMIT_ORDER
-                    and pending_setup is not None
-                    and pending_setup.get("limit_order_placed", False)
-                ):
-                    # The pending order has filled. Reconcile its TP using the
-                    # actual MT5 fill price before constructing second-entry data.
-                    Meta.run(
-                        symbol, False, False, lot, magic=MAGIC,
-                        pending_action="get"
-                    )
-                    # Refresh the row because UpdateTPAfterFill may have changed TP.
-                    _filled_exists, _filled_row = get_trade_state(symbol)
-                    if _filled_exists is None:
-                        # Do not guess while MT5 is temporarily unable to
-                        # provide the newly-filled position snapshot.
-                        elapsed = time_module.perf_counter() - loop_start_time
-                        remaining = LOOP_SECONDS - elapsed
-                        if remaining > 0:
-                            time_module.sleep(remaining)
-                        continue
-
-                    if not _filled_exists or _filled_row is None:
-                        # The pending order may have filled and closed extremely
-                        # quickly. Do not manufacture an active position.
-                        pending_setup = None
-                        continue
-
-                    row = _filled_row
-
-                    status = True
-                    buy = int(row.iloc[0]["position"]) == 0
-                    sell = int(row.iloc[0]["position"]) == 1
-                    pending_setup = None
-
-                    if USE_SECOND_ENTRY:
-                        filled_price = float(row.iloc[0]["price"])
-                        filled_sl = float(row.iloc[0]["sl"])
-                        filled_tp = float(row.iloc[0]["tp"])
-                        filled_risk = (
-                            filled_price - filled_sl
-                            if buy
-                            else filled_sl - filled_price
-                        )
-
-                        if filled_risk > 0:
-                            second_setup = {
-                                "direction": "BUY" if buy else "SELL",
-                                "entry": get_second_entry(
-                                    "BUY" if buy else "SELL",
-                                    filled_price,
-                                    filled_risk
-                                ),
-                                "sl": filled_sl,
-                                "tp": filled_tp,
-                                "setup_time": last_setup_time,
-                                "entry_time": data.index[-1]
-                            }
-                            second_pullback_touched = False
-                            second_order_placed = False
-
-                    print(
-                        f"{Fore.GREEN if buy else Fore.RED}"
-                        f"LIMIT ORDER FILLED -> {"BUY" if buy else "SELL"} POSITION ACTIVE"
-                        f"{Style.RESET_ALL}"
-                    )
-                else:
-                    print(
-                        "Abnormally position: "
-                        "you have an open position "
-                        "with OPTIMIZED SP2L TRADER VER13.0 "
-                        "but the status key is False!!"
-                    )
-
-            # =================================================
-            # 0.5-SECOND LIGHTWEIGHT MARKET UPDATE
-            #
-            # This single small request also tells us whether the M1
-            # candle changed. We avoid a second GetRates(0.5) request.
-            # =================================================
-
-            if symbol in market_data_cache:
-                probe_data, current_candle_time = update_lightweight_data(
-                    symbol,
-                    market_data_cache[symbol]
-                )
-            else:
-                probe_data, current_candle_time = update_lightweight_data(
-                    symbol,
-                    pd.DataFrame(
-                        columns=["open", "high", "low", "close", "EMA", "ADX"]
-                    )
-                )
-
-            if current_candle_time is None:
-                continue
-
-            # Use the timestamp from the MT5 chart data for Market Status logs.
-            _market_status_chart_time = current_candle_time
-
-            # =================================================
-            # FULL PROCESSING ONLY ON CANDLE CHANGE
-            # =================================================
-
-            new_candle = (
-                symbol not in market_data_cache
-                or last_processed_candle != current_candle_time
+        # =================================================
+        # NEWS STATUS
+        # =================================================
+        news_changed = False
+        now_wall_time = time_module.time()
+        if (
+            USE_NEWS_FILTER
+            and NEWS_CHECK_EVERY_LOOP
+            and (
+                last_news_file_check_time == 0.0
+                or now_wall_time - last_news_file_check_time >= NEWS_FILE_CHECK_INTERVAL_SECONDS
             )
-
-            if new_candle:
-
-                full_data = get_data(symbol)
-
-                if full_data is None or full_data.empty:
-                    continue
-
-                market_data_cache[symbol] = full_data
-                last_processed_candle = current_candle_time
-
-                # print(
-                #     f"\nNEW CANDLE -> FULL PROCESSING: "
-                #     f"{current_candle_time}"
-                # )
-
-            else:
-
-                # probe_data already contains the latest intrabar OHLC
-                # values and the lightweight EMA update.
-                market_data_cache[symbol] = probe_data
-
-            data = market_data_cache[symbol]
-
-            # =================================================
-            # TIME / DAY ENTRY BLOCK
-            # =================================================
-            # Use the raw candle timestamp from MT5. The user explicitly
-            # wants broker/chart time, so no timezone conversion is applied.
-            entry_block_reason = get_entry_block_reason(current_candle_time)
-
-            # =================================================
-            # NEWS BLOCK
-            # =================================================
-            # Keep spike detection visible in the log, but do not allow the
-            # strategy state machine to create/execute an entry while a
-            # high-impact news block is active.
-            if news_active:
-                last_news_spike_log_key = log_spike_blocked_by_news(
-                    data,
-                    news_state,
-                    last_news_spike_log_key
-                )
-
-                # No stale setup may survive the news window. Preserve
-                # `status` until get_trade_state() confirms that MT5 no longer
-                # has the position. This allows the normal SL/TP close handler
-                # to run even if the position closes during the news window.
-                pending_setup = None
-                trade_setup = None
-                second_setup = None
-                second_pullback_touched = False
-                second_order_placed = False
-                buy = False
-                sell = False
-
-                elapsed = time_module.perf_counter() - loop_start_time
-                remaining = LOOP_SECONDS - elapsed
-                if remaining > 0:
-                    time_module.sleep(remaining)
-                continue
-
-            # A cancelled/expired Entry-1 limit order must also remove any
-            # local second-entry state that may have been created for it.
-            if LIMIT_ORDER and pending_setup is None and not status:
-                second_setup = None
-                second_pullback_touched = False
-                second_order_placed = False
-
-            # =================================================
-            # TIME / DAY BLOCK -> NO NEW ENTRIES
-            # =================================================
-            # Existing positions are never force-closed by this filter.
-            # An Entry-1 LIMIT order, however, is a live future entry, so it
-            # must be cancelled when the no-trade window/day becomes active.
-            # The originating setup is consumed via last_setup_time so it
-            # cannot reappear repeatedly during the blocked period.
-            if entry_block_reason is not None:
-                if pending_setup is not None:
-                    if (
-                        LIMIT_ORDER
-                        and pending_setup.get("limit_order_placed", False)
-                    ):
-                        ticket = pending_setup.get("limit_order_ticket")
-                        if ticket is not None:
-                            Meta.run(
-                                symbol, False, False, lot, magic=MAGIC,
-                                pending_action="cancel", pending_ticket=ticket
-                            )
-                            print(
-                                f"{Fore.YELLOW}LIMIT ORDER CANCELLED -> "
-                                f"entry filter active ({entry_block_reason})"
-                                f"{Style.RESET_ALL}"
-                            )
-
-                    setup_time = pending_setup.get("setup_time")
-                    if setup_time is not None:
-                        last_setup_time = setup_time
-                    pending_setup = None
-
-                # A setup that would otherwise be detected on this candle
-                # is consumed for this candle only. When the next candle
-                # arrives, normal detection resumes if the filter allows it.
-                if current_candle_time is not None and not status:
-                    last_setup_time = current_candle_time
-
-                # The second entry is a new trade, so it is also blocked.
-                # Do not alter an already-open second position.
-                second_setup = None
-                second_pullback_touched = False
-
-                if last_entry_filter_log_reason != entry_block_reason:
-                    print(
-                        f"{Fore.YELLOW}ENTRY FILTER ACTIVE | "
-                        f"{entry_block_reason} -> new entries blocked"
-                        f"{Style.RESET_ALL}"
-                    )
-                    last_entry_filter_log_reason = entry_block_reason
-
-                elapsed = time_module.perf_counter() - loop_start_time
-                remaining = LOOP_SECONDS - elapsed
-                if remaining > 0:
-                    time_module.sleep(remaining)
-                continue
-
-            # The blocked period has ended. Reset the one-time log guard so
-            # the next blocked period can produce a fresh status message.
-            last_entry_filter_log_reason = None
-
-            # =================================================
-            # STRATEGY
-            #
-            # Strategy receives cached data. Therefore it no longer
-            # downloads/rebuilds NUMBER_OF_DATA every 0.5 second.
-            # Pending entry and current-candle setup detection remain
-            # active every 0.5 second.
-            # =================================================
-
-            last_setup_time_ref = [last_setup_time]
-            (
-                buy,
-                sell,
-                status,
-                sl,
-                tp,
-                pending_setup,
-                trade_setup
-            ) = Strategy(
-                symbol,
-                buy,
-                sell,
-                status,
-                pending_setup,
-                data=data,
-                last_setup_time=last_setup_time,
-                last_setup_time_ref=last_setup_time_ref
+        ):
+            news_state, news_changed, _news_available = read_news_status(
+                NEWS_STATUS_FILE,
+                news_state
             )
-            last_setup_time = last_setup_time_ref[0]
-
-            # =================================================
-            # EXECUTE ENTRY 1
-            # =================================================
-
-            if trade_setup is not None:
-
-                direction = trade_setup["direction"]
-
-                entry = trade_setup["entry"]
-                sl = trade_setup["sl"]
-                tp = trade_setup["tp"]
-
-                # Check Market Status for every proposed entry and every LIMIT
-                # repricing. LOG-ONLY reports the decision without changing
-                # execution; blocking mode is explicitly opt-in.
-                if USE_MARKET_STATUS_FILTER:
-                    market_payload, market_error = read_market_status()
-                    if market_payload is not None:
-                        market_allowed, _market_logged = log_market_status_decision(
-                            direction,
-                            market_payload,
-                            log_only=MARKET_STATUS_FILTER_LOG_ONLY,
-                            setup_time=trade_setup.get("setup_time"),
-                            entry_time=trade_setup.get("entry_time")
-                        )
-                        if not market_allowed and not MARKET_STATUS_FILTER_LOG_ONLY:
-                            # If a previously placed LIMIT order is being
-                            # repriced, cancel it and verify server state first.
-                            if trade_setup.get("limit_order_update", False) and pending_setup is not None:
-                                ticket = pending_setup.get("limit_order_ticket")
-                                if ticket is not None:
-                                    Meta.run(
-                                        symbol, False, False, lot, magic=MAGIC,
-                                        pending_action="cancel", pending_ticket=ticket
-                                    )
-                                state = Meta.run(
-                                    symbol, False, False, lot,
-                                    magic=MAGIC, pending_action="state"
-                                )
-                                if (
-                                    state is not None
-                                    and state.get("query_ok", False)
-                                    and state.get("order") is None
-                                    and state.get("position") is None
-                                ):
-                                    _clear_state_log((
-                                        "market_status_cancel_unconfirmed",
-                                        str(trade_setup.get("setup_time")), ticket
-                                    ))
-                                    pending_setup = None
-                                    last_setup_time = trade_setup.get("setup_time", last_setup_time)
-                                    last_setup_time_ref[0] = last_setup_time
-                                    trade_setup = None
-                                else:
-                                    _log_state_once(
-                                        (
-                                            "market_status_cancel_unconfirmed",
-                                            str(trade_setup.get("setup_time")), ticket
-                                        ),
-                                        f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
-                                    )
-                                    trade_setup = None
-                            else:
-                                setup_time_to_consume = trade_setup.get("setup_time")
-                                if setup_time_to_consume is not None:
-                                    last_setup_time = setup_time_to_consume
-                                    last_setup_time_ref[0] = setup_time_to_consume
-                                pending_setup = None
-                                trade_setup = None
-
-                            if trade_setup is None:
-                                elapsed = time_module.perf_counter() - loop_start_time
-                                remaining = LOOP_SECONDS - elapsed
-                                if remaining > 0:
-                                    time_module.sleep(remaining)
-                                continue
-
-                # Check SR on every proposed entry and every LIMIT repricing.
-                # Log-only is the safe initial rollout; live blocking is opt-in.
-                sr_should_check = (
-                    USE_SR_FILTER
-                    and (
-                        (trade_setup.get("limit_order", False) or trade_setup.get("limit_order_update", False))
-                        and SR_BLOCK_PENDING_ORDERS
-                        or (not trade_setup.get("limit_order", False) and not trade_setup.get("limit_order_update", False))
-                        and SR_BLOCK_MARKET_ORDERS
-                    )
+            if _news_available and not news_state.get("_force_reload", False):
+                last_news_file_check_time = now_wall_time
+            else:
+                # Internal recovery: retry soon and force read_news_status() to
+                # reopen/parse the JSON instead of trusting the old mtime cache.
+                retry_seconds = max(1, int(NEWS_READ_RETRY_INTERVAL_SECONDS))
+                last_news_file_check_time = (
+                    now_wall_time - NEWS_FILE_CHECK_INTERVAL_SECONDS + retry_seconds
                 )
-                if sr_should_check:
-                    sr_level = evaluate_sr_entry(direction, entry, sl, tp)
-                    if sr_level is not None:
-                        log_sr_decision(
-                            direction, entry, sl, tp, sr_level,
-                            log_only=SR_FILTER_LOG_ONLY,
-                            setup_time=trade_setup.get("setup_time"),
-                            entry_time=trade_setup.get("entry_time")
-                        )
-                        if not SR_FILTER_LOG_ONLY:
-                            # If this was an existing pending order being repriced,
-                            # cancel and reconcile it before discarding local state.
-                            if trade_setup.get("limit_order_update", False) and pending_setup is not None:
-                                ticket = pending_setup.get("limit_order_ticket")
-                                if ticket is not None:
-                                    Meta.run(symbol, False, False, lot, magic=MAGIC, pending_action="cancel", pending_ticket=ticket)
-                                state = Meta.run(symbol, False, False, lot, magic=MAGIC, pending_action="state")
-                                if state is not None and state.get("query_ok", False) and state.get("order") is None and state.get("position") is None:
-                                    _clear_state_log(("sr_cancel_unconfirmed", str(trade_setup.get("setup_time")), ticket))
-                                    pending_setup = None
-                                    last_setup_time = trade_setup.get("setup_time", last_setup_time)
-                                    last_setup_time_ref[0] = last_setup_time
-                                    trade_setup = None
-                                else:
-                                    _log_state_once(
-                                        ("sr_cancel_unconfirmed", str(trade_setup.get("setup_time")), ticket),
-                                        f"{Fore.YELLOW}SR FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
-                                    )
-                                    trade_setup = None
-                            else:
-                                setup_time_to_consume = trade_setup.get("setup_time")
-                                if setup_time_to_consume is not None:
-                                    last_setup_time = setup_time_to_consume
-                                    last_setup_time_ref[0] = setup_time_to_consume
-                                # A blocked setup is terminal: do not leave its
-                                # local pending state available for another order attempt.
-                                pending_setup = None
-                                trade_setup = None
-                            if trade_setup is None:
-                                elapsed = time_module.perf_counter() - loop_start_time
-                                remaining = LOOP_SECONDS - elapsed
-                                if remaining > 0:
-                                    time_module.sleep(remaining)
-                                continue
 
-                print()
-                print("-" * 75)
+            current_read_error = (
+                str(news_state.get("error") or "read_error")
+                if news_state.get("_force_reload", False) else None
+            )
+            if current_read_error and current_read_error != last_news_read_error:
                 print(
-                    f"{Fore.GREEN if direction == 'BUY' else Fore.RED}"
-                    f"VALID {direction} ENTRY"
+                    f"{Fore.YELLOW}NEWS FILTER | {_news_log_time(symbol)} | "
+                    f"JSON READ RETRY ({current_read_error}); "
+                    f"last valid state retained; retry in "
+                    f"{NEWS_READ_RETRY_INTERVAL_SECONDS}s.{Style.RESET_ALL}"
+                )
+            elif last_news_read_error and current_read_error is None:
+                print(
+                    f"{Fore.GREEN}NEWS FILTER | {_news_log_time(symbol)} | "
+                    f"JSON READ RECOVERED; fresh status loaded.{Style.RESET_ALL}"
+                )
+            last_news_read_error = current_read_error
+
+        news_available = (
+            USE_NEWS_FILTER
+            and bool(news_state.get("_available", False))
+        )
+
+        if USE_NEWS_FILTER:
+            now_log = time_module.time()
+            if not news_available:
+                reason = str(news_state.get("error", "unavailable"))
+                should_log = last_news_status_available is not False
+                if should_log:
+                    print(
+                        f"{Fore.RED}NEWS FILTER | "
+                        f"{_news_log_time(symbol)} | "
+                        f"status unavailable ({reason}) -> retaining last valid state; retrying."
+                        f"{Style.RESET_ALL}"
+                    )
+                    last_news_unavailable_log_time = now_log
+            elif last_news_status_available is not True:
+                print(
+                    f"{Fore.GREEN}NEWS FILTER | "
+                    f"{_news_log_time(symbol)} | "
+                    f"news feed connected; receiving news status."
                     f"{Style.RESET_ALL}"
                 )
+            last_news_status_available = news_available
 
-                print(
-                    "Setup time :",
-                    trade_setup["setup_time"]
-                )
+        news_high_impact = (
+            news_available
+            and bool(news_state.get("high_impact", False))
+        )
 
-                print(
-                    "Entry time :",
-                    trade_setup["entry_time"]
-                )
+        # A transient file-read error must not synthesize a news activation.
+        # read_news_status() retains the last valid state while it retries.
+        news_active = news_high_impact and BLOCK_NEW_ENTRIES_ON_NEWS
 
-                print(
-                    "Entry      :",
-                    round(entry, DIGITS)
-                )
+        if news_high_impact and (not last_news_active or news_changed):
+            # Provider titles and event IDs are not event identity. Multiple
+            # feeds may label the same release differently; scheduled date
+            # and minute are the canonical key for activation/logging.
+            current_news_time_key = _news_activation_time_key(news_state)
 
-                print(
-                    "SL         :",
-                    round(sl, DIGITS)
-                )
+            if current_news_time_key != last_news_event_id:
+                handle_news_activation(symbol, news_state)
+                last_news_event_id = current_news_time_key
 
-                print(
-                    "TP         :",
-                    round(tp, DIGITS)
-                )
+            # A setup that existed before the news must not survive the
+            # news window. It will have to be detected again afterwards.
+            # IMPORTANT: do not reset `status` here. It represents the
+            # live position state; resetting it before MT5 confirms the
+            # position is closed suppresses close detection and can leave
+            # an open position looking "abnormal" to the strategy.
+            pending_setup = None
+            second_setup = None
+            second_pullback_touched = False
+            second_order_placed = False
+            buy = False
+            sell = False
 
-                print(
-                    "Risk       :",
-                    round(
-                        trade_setup["risk"],
-                        DIGITS
-                    )
-                )
+        if (
+            news_available
+            and not news_active
+            and last_news_active
+        ):
+            print()
+            print(
+                f"{Fore.GREEN}NEWS FILTER | {_news_log_time(symbol)} | "
+                f"NEWS BLOCK CLEARED -> NEW ENTRIES ENABLED"
+                f"{Style.RESET_ALL}"
+            )
+            print("Event :", news_state.get("event", ""))
+            print("Until :", _broker_chart_event_time_text(news_state.get("block_end_broker") or news_state.get("block_end_utc") or news_state.get("block_end") or ""))
 
-                print(
-                    "Second     :",
-                    round(
-                        trade_setup["second_entry"],
-                        DIGITS
-                    )
-                )
+        last_news_active = news_active
 
-                print("-" * 75)
+        selected = mt5.symbol_select(
+            symbol
+        )
 
-                trade_lot = lot
-                if not USE_FIXED_LOT and not trade_setup.get("limit_order_update", False):
-                    sizing_entry = float(trade_setup.get("limit_price", entry)) if trade_setup.get("limit_order", False) else float(entry)
-                    trade_lot, _risk_pct, _tp_streak, _risk_cash = calculate_risk_based_lot(
-                        symbol, direction, sizing_entry, sl, lot, magic=MAGIC
-                    )
-                    if trade_lot is None:
-                        # The configured risk budget cannot be respected with
-                        # this broker's minimum lot/margin; consume this setup
-                        # rather than retrying and repeatedly logging it.
-                        setup_time_to_consume = trade_setup.get("setup_time")
-                        if setup_time_to_consume is not None:
-                            last_setup_time = setup_time_to_consume
-                        pending_setup = None
-                        trade_setup = None
-                        continue
+        if not selected:
 
-                if trade_setup.get("limit_order_update", False):
-                    # The pending order already exists. Strategy has modified
-                    # its price; keep the local second-entry calculations in
-                    # sync with the new risk/TP, but do not place another order.
-                    if USE_SECOND_ENTRY:
-                        second_setup = None
-                    trade_setup = None
+            _log_state_once(
+                ("symbol_select_failed", symbol),
+                f"\nERROR - Failed to select '{symbol}' in MetaTrader 5 "
+                f"with error : {mt5.last_error()}"
+            )
+            continue
 
-                elif trade_setup.get("limit_order", False):
-                    # Pending orders use the exact requested limit price. TP
-                    # is derived from that price and the fixed SL, so it does
-                    # not depend on a later market quote.
-                    limit_price = float(trade_setup["limit_price"])
-                    # Pending orders carry a safe initial TP; when filled, Meta.run
-                    # reconciles TP against the actual MT5 position fill price.
-                    Meta.SetExecutionBasedTP(
-                        enabled=True, tp_r=TP_R, signal_entry=limit_price
-                    )
+        _clear_state_log(("symbol_select_failed", symbol))
 
-                    limit_wait_key = (
-                        "limit_price_wait",
-                        str(trade_setup.get("setup_time")),
-                        str(direction)
-                    )
-                    if not _limit_order_price_is_valid(symbol, direction, limit_price):
-                        _log_state_once(
-                            limit_wait_key,
-                            f"{Fore.YELLOW}LIMIT ORDER WAITING | {direction} | "
-                            f"price:{round(limit_price, DIGITS)} is temporarily on the wrong side of market; "
-                            f"setup retained for retry.{Style.RESET_ALL}"
-                        )
-                        # The quote may have crossed between Strategy's pre-check
-                        # and this final execution check. Keep the setup alive so
-                        # the next poll can retry; do not consume the setup here.
-                        trade_setup = None
-                        continue
+        # =================================================
+        # CHECK EXISTING POSITION
+        # =================================================
 
-                    # The quote is valid at the actual submission check; allow
-                    # this same setup to report a future independent wait event.
-                    _clear_state_log(limit_wait_key)
-                    result = Meta.run(
-                        symbol,
-                        direction == "BUY",
-                        direction == "SELL",
-                        trade_lot,
-                        tp,
-                        sl,
-                        MAGIC,
-                        stopLossPure=True,
-                        pending_action="place",
-                        pending_price=limit_price,
-                        pending_sl=sl,
-                        pending_tp=tp,
-                        pending_comment="SP2L Limit Entry",
-                    )
+        position_exists, row = get_trade_state(
+            symbol
+        )
 
-                    result_retcode = getattr(result, "retcode", None) if result is not None else None
-                    result_is_existing_order = (
-                        result is not None
-                        and hasattr(result, "ticket")
-                        and int(getattr(result, "magic", -1)) == int(MAGIC)
-                    )
-                    if result is not None and (
-                        result_retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED)
-                        or result_is_existing_order
-                    ):
-                        pending_setup["limit_order_placed"] = True
-                        pending_setup["limit_order_ticket"] = int(result.order) if hasattr(result, "order") else (int(result.ticket) if hasattr(result, "ticket") else None)
-                        pending_setup["limit_price"] = limit_price
-                        if LIMIT_ORDER_PRICE_SOURCE == "PULLBACK_LOW":
-                            pending_setup["limit_reference_time"] = data.index[-2]
-                        else:
-                            pending_setup["limit_reference_time"] = pending_setup["setup_time"]
-                        print(
-                            f"{Fore.CYAN}LIMIT ORDER PLACED | "
-                            f"{direction} | price:{round(limit_price, DIGITS)} | "
-                            f"SL:{round(sl, DIGITS)} | TP:{round(tp, DIGITS)} | "
-                            f"ticket:{pending_setup["limit_order_ticket"]}"
-                            f"{Style.RESET_ALL}"
-                        )
-                    else:
-                        # Do not consume a valid setup merely because Meta.run
-                        # returned None / an unaccepted result. Keep it alive;
-                        # Meta.run rechecks positions/orders before every retry,
-                        # preventing duplicate placement if the first request's
-                        # outcome was ambiguous.
-                        pending_setup["limit_order_placed"] = False
-                        pending_setup["limit_order_ticket"] = None
-                        pending_setup["limit_price"] = limit_price
-                        print(
-                            f"{Fore.YELLOW}LIMIT ORDER NOT CONFIRMED | setup retained for retry | "
-                            f"Meta result={result!r}"
-                            f"{Style.RESET_ALL}"
-                        )
+        # A failed MT5 position query is UNKNOWN, not a closed position.
+        # Skip this cycle so no close message, duplicate entry, or abnormal
+        # position handling can be triggered by a transient API failure.
+        if position_exists is None:
+            elapsed = time_module.perf_counter() - loop_start_time
+            remaining = LOOP_SECONDS - elapsed
+            if remaining > 0:
+                time_module.sleep(remaining)
+            continue
 
-                    # Consume the pattern only after a confirmed pending order
-                    # (or an already-existing matching order) was found.
-                    if pending_setup is not None and pending_setup.get("limit_order_placed", False):
-                        last_setup_time = trade_setup["setup_time"]
+        # -------------------------------------------------
+        # Trade duration management
+        # -------------------------------------------------
+        # This runs on the live Entry-1 position before the normal close/fill
+        # state handling. It never opens a trade and never changes setup
+        # lifecycle state. The actual SL/TP/close requests are routed through
+        # Meta.run so the central execution path remains the single order gateway.
+        if position_exists and status and USE_TRADE_DURATION_MANAGEMENT:
+            duration_result = manage_trade_duration(
+                symbol, row, lot, magic=MAGIC,
+                current_candle_time=current_candle_time
+            )
+            if duration_result == "CLOSED":
+                # Do not immediately manufacture a closed state. The next
+                # poll will confirm MT5 no longer has the position and the
+                # existing Strategy Position closed handler will run normally.
+                pass
+            elif duration_result is None:
+                # A failed management request is retried on the next poll.
+                pass
 
-                else:
-                    # TP is calculated by Meta at the actual executable
-                    # Ask/Bid using the fixed SL and TP_R.
-                    Meta.SetExecutionBasedTP(
-                        enabled=True,
-                        tp_r=TP_R,
-                        signal_entry=entry
-                    )
+        # -------------------------------------------------
+        # Stop loss / position closed
+        # -------------------------------------------------
 
-                    Meta.run(
-                        symbol,
-                        buy,
-                        sell,
-                        trade_lot,
-                        tp,
-                        sl,
-                        MAGIC,
-                        stopLossPure=True
-                    )
+        if not position_exists and status:
 
-                    # Mark the originating setup candle as consumed immediately.
-                    last_setup_time = trade_setup["setup_time"]
+            # Clear per-ticket duration state only after MT5 confirms the
+            # position is gone, so a later trade starts with a fresh baseline.
+            duration_stage1_tickets.clear()
+            duration_stage2_tickets.clear()
+            duration_initial_prices.clear()
+            duration_tracking_start_candles.clear()
 
-                # =================================================
-                # SECOND ENTRY SETUP
-                # =================================================
-
-                if USE_SECOND_ENTRY and not trade_setup.get("limit_order", False):
-
-                    second_setup = {
-                        "direction": direction,
-                        "entry": trade_setup["second_entry"],
-                        "sl": sl,
-                        # The second trade must use exactly the same TP
-                        # level as the first trade. It is an absolute price,
-                        # not a new TP_R calculation from the second entry.
-                        # however, it'll update in meta by first entry new tp
-                        "tp": tp,
-                        "setup_time": trade_setup["setup_time"],
-                        "entry_time": trade_setup["entry_time"],
-                        "first_entry_lot": trade_lot
-                    }
-
-                    # A new second-entry setup starts with no pullback
-                    # having occurred yet.
-                    second_pullback_touched = False
-
-                    print(
-                        f"{Fore.MAGENTA}"
-                        f"Second entry is ENABLED."
-                        f"{Style.RESET_ALL}"
-                    )
-
-                    print(
-                        "Second entry price:",
-                        round(
-                            second_setup["entry"],
-                            DIGITS
-                        )
-                    )
-
-                    print(
-                        "Second entry volume:",
-                        trade_lot * SECOND_ENTRY_VOLUME_MULTIPLIER
-                    )
-
-                trade_setup = None
-
-            # =================================================
-            # MANAGE SECOND ENTRY ORDER / POSITION
-            #
-            # second_status is independent from the first-entry
-            # status. The second trade uses SECOND_ENTRY_MAGIC=9.
-            # =================================================
+            status = False
+            buy = False
+            sell = False
+            pending_setup = None
 
             if USE_SECOND_ENTRY:
-
                 (
-                    second_position_exists,
-                    second_row,
-                    second_pending_exists,
-                    second_pending_row
+                    _second_position_exists,
+                    _second_row,
+                    _second_pending_exists,
+                    _second_pending_row
                 ) = get_second_trade_state(symbol)
 
-                # ---------------------------------------------
-                # Pending order -> active position
-                # ---------------------------------------------
-                if second_position_exists and not second_status:
-
-                    second_status = True
-
-                    print(
-                        f"{Fore.MAGENTA}"
-                        f"Second entry position is ACTIVE "
-                        f"(magic:{SECOND_ENTRY_MAGIC})"
-                        f"{Style.RESET_ALL}"
+                if (
+                    _second_pending_exists
+                    and
+                    not _second_position_exists
+                ):
+                    cancel_second_pending_order(
+                        symbol,
+                        _second_pending_row
                     )
 
-                # ---------------------------------------------
-                # Active second position -> closed
-                # ---------------------------------------------
-                elif (
-                    not second_position_exists
-                    and second_status
-                ):
-
-                    second_status = False
+                if not _second_position_exists:
                     second_setup = None
+                    second_status = False
                     second_order_placed = False
                     second_pullback_touched = False
 
+            print(
+                f"Strategy "
+                f"{Fore.YELLOW}"
+                f"Position closed / SL or TP hit!"
+                f"{Style.RESET_ALL}"
+            )
+
+        # -------------------------------------------------
+        # Abnormal open position
+        # -------------------------------------------------
+
+        elif position_exists and not status:
+
+            # A broker-confirmed position for this symbol/MAGIC must never stay
+            # unmanaged merely because the local pending_setup was lost. The
+            # normal path preserves pending_setup until MT5 history confirms its
+            # terminal state; this is an independent safety net for recovery.
+            _pending_fill_confirmed = (
+                LIMIT_ORDER
+                and pending_setup is not None
+                and pending_setup.get("limit_order_placed", False)
+            )
+
+            if LIMIT_ORDER:
+                # Reconcile TP from the actual fill price through Meta's central
+                # execution path, regardless of whether local setup still exists.
+                Meta.run(
+                    symbol, False, False, lot, magic=MAGIC,
+                    pending_action="get"
+                )
+
+                _filled_exists, _filled_row = get_trade_state(symbol)
+                if _filled_exists is None:
+                    elapsed = time_module.perf_counter() - loop_start_time
+                    remaining = LOOP_SECONDS - elapsed
+                    if remaining > 0:
+                        time_module.sleep(remaining)
+                    continue
+
+                if not _filled_exists or _filled_row is None:
+                    # Position disappeared between snapshots; do not invent state.
+                    pending_setup = None
+                    continue
+
+                row = _filled_row
+
+            # Adopt only the live position already filtered by symbol and MAGIC.
+            status = True
+            buy = int(row.iloc[0]["position"]) == int(mt5.POSITION_TYPE_BUY)
+            sell = int(row.iloc[0]["position"]) == int(mt5.POSITION_TYPE_SELL)
+
+            if pending_setup is not None and pending_setup.get("setup_time") is not None:
+                last_setup_time = pending_setup["setup_time"]
+            else:
+                try:
+                    _opened_epoch = int(row.iloc[0].get("time_open", 0) or 0)
+                    if _opened_epoch > 0:
+                        last_setup_time = (
+                            pd.to_datetime(_opened_epoch, unit="s", utc=True)
+                            .tz_localize(None)
+                            .floor("min")
+                        )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+            pending_setup = None
+
+            if USE_SECOND_ENTRY:
+                filled_price = float(row.iloc[0]["price"])
+                filled_sl = float(row.iloc[0]["sl"])
+                filled_tp = float(row.iloc[0]["tp"])
+                filled_risk = (
+                    filled_price - filled_sl
+                    if buy
+                    else filled_sl - filled_price
+                )
+
+                if filled_risk > 0:
+                    _entry_epoch = int(row.iloc[0].get("time_open", 0) or 0)
+                    _entry_time = (
+                        pd.to_datetime(_entry_epoch, unit="s", utc=True).tz_localize(None)
+                        if _entry_epoch > 0 else last_setup_time
+                    )
+                    second_setup = {
+                        "direction": "BUY" if buy else "SELL",
+                        "entry": get_second_entry(
+                            "BUY" if buy else "SELL",
+                            filled_price,
+                            filled_risk
+                        ),
+                        "sl": filled_sl,
+                        "tp": filled_tp,
+                        "setup_time": last_setup_time,
+                        "entry_time": _entry_time
+                    }
+                    second_pullback_touched = False
+                    second_order_placed = False
+
+            if _pending_fill_confirmed:
+                print(
+                    f"{Fore.GREEN if buy else Fore.RED}"
+                    f"LIMIT ORDER FILL RECOVERED -> {'BUY' if buy else 'SELL'} POSITION ACTIVE"
+                    f"{Style.RESET_ALL}"
+                )
+            else:
+                print(
+                    f"{Fore.YELLOW}BROKER POSITION STATE RECOVERED -> "
+                    f"{'BUY' if buy else 'SELL'} | MAGIC:{MAGIC}{Style.RESET_ALL}"
+                )
+
+        # =================================================
+        # 0.5-SECOND LIGHTWEIGHT MARKET UPDATE
+        #
+        # This single small request also tells us whether the M1
+        # candle changed. We avoid a second GetRates(0.5) request.
+        # =================================================
+
+        if symbol in market_data_cache:
+            probe_data, current_candle_time = update_lightweight_data(
+                symbol,
+                market_data_cache[symbol]
+            )
+        else:
+            probe_data, current_candle_time = update_lightweight_data(
+                symbol,
+                pd.DataFrame(
+                    columns=["open", "high", "low", "close", "EMA", "ADX"]
+                )
+            )
+
+        if current_candle_time is None:
+            continue
+
+        # Use the timestamp from the MT5 chart data for Market Status logs.
+        _market_status_chart_time = current_candle_time
+
+        # =================================================
+        # FULL PROCESSING ONLY ON CANDLE CHANGE
+        # =================================================
+
+        new_candle = (
+            symbol not in market_data_cache
+            or last_processed_candle != current_candle_time
+        )
+
+        if new_candle:
+
+            full_data = get_data(symbol)
+
+            if full_data is None or full_data.empty:
+                _sp2l_write_setup_scan_diagnostic(
+                    symbol, None, current_candle_time,
+                    tick_ok=_tick_ok,
+                    entry_block_reason="MARKET_DATA_UNAVAILABLE",
+                    news_active=news_active,
+                    position_exists=position_exists,
+                    position_status=status,
+                    pending_setup=pending_setup,
+                    last_setup_time=last_setup_time
+                )
+                continue
+
+            market_data_cache[symbol] = full_data
+            last_processed_candle = current_candle_time
+
+            # print(
+            #     f"\nNEW CANDLE -> FULL PROCESSING: "
+            #     f"{current_candle_time}"
+            # )
+
+        else:
+
+            # probe_data already contains the latest intrabar OHLC
+            # values and the lightweight EMA update.
+            market_data_cache[symbol] = probe_data
+
+        data = market_data_cache[symbol]
+
+        # =================================================
+        # TIME / DAY ENTRY BLOCK
+        # =================================================
+        # Meta.GetRates returns MT5 epoch timestamps as naive UTC. All SP2L
+        # time/day filters interpret these consistently as UTC; broker display
+        # offsets are never applied to the internal rate timestamps.
+        entry_block_reason = get_entry_block_reason(current_candle_time)
+        us_holiday_block_reason = _us_market_holiday_entry_block()
+        if us_holiday_block_reason is not None:
+            if entry_block_reason:
+                entry_block_reason = f"{entry_block_reason}; {us_holiday_block_reason}"
+            else:
+                entry_block_reason = us_holiday_block_reason
+
+        # Record the detector inputs/results once per new M1 candle, even when
+        # there is no setup or a later entry gate prevents Strategy from running.
+        _sp2l_write_setup_scan_diagnostic(
+            symbol, data, current_candle_time,
+            tick_ok=_tick_ok,
+            entry_block_reason=entry_block_reason,
+            news_active=news_active,
+            position_exists=position_exists,
+            position_status=status,
+            pending_setup=pending_setup,
+            last_setup_time=last_setup_time
+        )
+
+        # =================================================
+        # NEWS BLOCK
+        # =================================================
+        # Keep spike detection visible in the log, but do not allow the
+        # strategy state machine to create/execute an entry while a
+        # high-impact news block is active.
+        if news_active:
+            last_news_spike_log_key = log_spike_blocked_by_news(
+                data,
+                news_state,
+                last_news_spike_log_key
+            )
+
+            # No stale setup may survive the news window. Preserve
+            # `status` until get_trade_state() confirms that MT5 no longer
+            # has the position. This allows the normal SL/TP close handler
+            # to run even if the position closes during the news window.
+            pending_setup = None
+            trade_setup = None
+            second_setup = None
+            second_pullback_touched = False
+            second_order_placed = False
+            buy = False
+            sell = False
+
+            elapsed = time_module.perf_counter() - loop_start_time
+            remaining = LOOP_SECONDS - elapsed
+            if remaining > 0:
+                time_module.sleep(remaining)
+            continue
+
+        # A cancelled/expired Entry-1 limit order must also remove any
+        # local second-entry state that may have been created for it.
+        if LIMIT_ORDER and pending_setup is None and not status:
+            second_setup = None
+            second_pullback_touched = False
+            second_order_placed = False
+
+        # =================================================
+        # TIME / DAY BLOCK -> NO NEW ENTRIES
+        # =================================================
+        # Existing positions are never force-closed by this filter.
+        # An Entry-1 LIMIT order, however, is a live future entry, so it
+        # must be cancelled when the no-trade window/day becomes active.
+        # The originating setup is consumed via last_setup_time so it
+        # cannot reappear repeatedly during the blocked period.
+        if entry_block_reason is not None:
+            if us_holiday_block_reason is not None:
+                _us_holiday_cancel_pending_orders(symbol)
+
+            if pending_setup is not None:
+                if (
+                    LIMIT_ORDER
+                    and pending_setup.get("limit_order_placed", False)
+                ):
+                    ticket = pending_setup.get("limit_order_ticket")
+                    if ticket is not None:
+                        Meta.run(
+                            symbol, False, False, lot, magic=MAGIC,
+                            pending_action="cancel", pending_ticket=ticket
+                        )
+                        print(
+                            f"{Fore.YELLOW}LIMIT ORDER CANCELLED -> "
+                            f"entry filter active ({entry_block_reason})"
+                            f"{Style.RESET_ALL}"
+                        )
+
+                setup_time = pending_setup.get("setup_time")
+                if setup_time is not None:
+                    last_setup_time = setup_time
+                pending_setup = None
+
+            # A setup that would otherwise be detected on this candle
+            # is consumed for this candle only. When the next candle
+            # arrives, normal detection resumes if the filter allows it.
+            if current_candle_time is not None and not status:
+                last_setup_time = current_candle_time
+
+            # The second entry is a new trade, so it is also blocked.
+            # Do not alter an already-open second position.
+            second_setup = None
+            second_pullback_touched = False
+
+            if last_entry_filter_log_reason != entry_block_reason:
+                print(
+                    f"{Fore.YELLOW}ENTRY FILTER ACTIVE | "
+                    f"{entry_block_reason} -> new entries blocked"
+                    f"{Style.RESET_ALL}"
+                )
+                last_entry_filter_log_reason = entry_block_reason
+
+            elapsed = time_module.perf_counter() - loop_start_time
+            remaining = LOOP_SECONDS - elapsed
+            if remaining > 0:
+                time_module.sleep(remaining)
+            continue
+
+        # The blocked period has ended. Reset the one-time log guard so
+        # the next blocked period can produce a fresh status message.
+        last_entry_filter_log_reason = None
+
+        # =================================================
+        # STRATEGY
+        #
+        # Strategy receives cached data. Therefore it no longer
+        # downloads/rebuilds NUMBER_OF_DATA every 0.5 second.
+        # Pending entry and current-candle setup detection remain
+        # active every 0.5 second.
+        # =================================================
+
+        last_setup_time_ref = [last_setup_time]
+        strategy_started = time_module.perf_counter()
+        # Candle/setup evaluation is driven by MT5 rate data and remains active
+        # while the terminal is connected, even if the separately-polled live
+        # tick-health flag is temporarily false. Actual order submission below
+        # performs a fresh, independent tick validation.
+        (
+            buy,
+            sell,
+            status,
+            sl,
+            tp,
+            pending_setup,
+            trade_setup
+        ) = Strategy(
+            symbol,
+            buy,
+            sell,
+            status,
+            pending_setup,
+            data=data,
+            last_setup_time=last_setup_time,
+            last_setup_time_ref=last_setup_time_ref
+        )
+        strategy_elapsed_ms = (time_module.perf_counter() - strategy_started) * 1000.0
+        last_setup_time = last_setup_time_ref[0]
+        if trade_setup is not None:
+            _sp2l_write_execution_diagnostic(
+                symbol, "STRATEGY_CANDIDATE",
+                setup_time=trade_setup.get("setup_time"),
+                direction=trade_setup.get("direction"),
+                entry_price=trade_setup.get("limit_price", trade_setup.get("entry")),
+                cached_tick_ok=_tick_ok, cached_tick_age=_tick_age,
+                elapsed_ms=round(strategy_elapsed_ms, 3),
+                throttle_key=(str(trade_setup.get("setup_time")), trade_setup.get("direction"), "candidate"),
+                throttle_seconds=1.0,
+            )
+
+        # =================================================
+        # EXECUTE ENTRY 1
+        # =================================================
+
+        if trade_setup is not None:
+
+            direction = trade_setup["direction"]
+
+            entry = trade_setup["entry"]
+            sl = trade_setup["sl"]
+            tp = trade_setup["tp"]
+
+            # Check Market Status for every proposed entry and every LIMIT
+            # repricing. LOG-ONLY reports the decision without changing
+            # execution; blocking mode is explicitly opt-in.
+            if USE_MARKET_STATUS_FILTER:
+                market_payload, market_error = read_market_status()
+                if market_payload is not None:
+                    market_allowed, _market_logged = log_market_status_decision(
+                        direction,
+                        market_payload,
+                        log_only=MARKET_STATUS_FILTER_LOG_ONLY,
+                        setup_time=trade_setup.get("setup_time"),
+                        entry_time=trade_setup.get("entry_time")
+                    )
+                    if not market_allowed and not MARKET_STATUS_FILTER_LOG_ONLY:
+                        # If a previously placed LIMIT order is being
+                        # repriced, cancel it and verify server state first.
+                        if trade_setup.get("limit_order_update", False) and pending_setup is not None:
+                            ticket = pending_setup.get("limit_order_ticket")
+                            if ticket is not None:
+                                Meta.run(
+                                    symbol, False, False, lot, magic=MAGIC,
+                                    pending_action="cancel", pending_ticket=ticket
+                                )
+                            state = Meta.run(
+                                symbol, False, False, lot,
+                                magic=MAGIC, pending_action="state"
+                            )
+                            if (
+                                state is not None
+                                and state.get("query_ok", False)
+                                and state.get("order") is None
+                                and state.get("position") is None
+                            ):
+                                _clear_state_log((
+                                    "market_status_cancel_unconfirmed",
+                                    str(trade_setup.get("setup_time")), ticket
+                                ))
+                                pending_setup = None
+                                last_setup_time = trade_setup.get("setup_time", last_setup_time)
+                                last_setup_time_ref[0] = last_setup_time
+                                trade_setup = None
+                            else:
+                                _log_state_once(
+                                    (
+                                        "market_status_cancel_unconfirmed",
+                                        str(trade_setup.get("setup_time")), ticket
+                                    ),
+                                    f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
+                                )
+                                trade_setup = None
+                        else:
+                            setup_time_to_consume = trade_setup.get("setup_time")
+                            if setup_time_to_consume is not None:
+                                last_setup_time = setup_time_to_consume
+                                last_setup_time_ref[0] = setup_time_to_consume
+                            pending_setup = None
+                            trade_setup = None
+
+                        if trade_setup is None:
+                            elapsed = time_module.perf_counter() - loop_start_time
+                            remaining = LOOP_SECONDS - elapsed
+                            if remaining > 0:
+                                time_module.sleep(remaining)
+                            continue
+
+            # Check SR on every proposed entry and every LIMIT repricing.
+            # Log-only is the safe initial rollout; live blocking is opt-in.
+            sr_should_check = (
+                USE_SR_FILTER
+                and (
+                    (trade_setup.get("limit_order", False) or trade_setup.get("limit_order_update", False))
+                    and SR_BLOCK_PENDING_ORDERS
+                    or (not trade_setup.get("limit_order", False) and not trade_setup.get("limit_order_update", False))
+                    and SR_BLOCK_MARKET_ORDERS
+                )
+            )
+            if sr_should_check:
+                sr_level = evaluate_sr_entry(direction, entry, sl, tp)
+                if sr_level is not None:
+                    log_sr_decision(
+                        direction, entry, sl, tp, sr_level,
+                        log_only=SR_FILTER_LOG_ONLY,
+                        setup_time=trade_setup.get("setup_time"),
+                        entry_time=trade_setup.get("entry_time")
+                    )
+                    if not SR_FILTER_LOG_ONLY:
+                        # If this was an existing pending order being repriced,
+                        # cancel and reconcile it before discarding local state.
+                        if trade_setup.get("limit_order_update", False) and pending_setup is not None:
+                            ticket = pending_setup.get("limit_order_ticket")
+                            if ticket is not None:
+                                Meta.run(symbol, False, False, lot, magic=MAGIC, pending_action="cancel", pending_ticket=ticket)
+                            state = Meta.run(symbol, False, False, lot, magic=MAGIC, pending_action="state")
+                            if state is not None and state.get("query_ok", False) and state.get("order") is None and state.get("position") is None:
+                                _clear_state_log(("sr_cancel_unconfirmed", str(trade_setup.get("setup_time")), ticket))
+                                pending_setup = None
+                                last_setup_time = trade_setup.get("setup_time", last_setup_time)
+                                last_setup_time_ref[0] = last_setup_time
+                                trade_setup = None
+                            else:
+                                _log_state_once(
+                                    ("sr_cancel_unconfirmed", str(trade_setup.get("setup_time")), ticket),
+                                    f"{Fore.YELLOW}SR FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
+                                )
+                                trade_setup = None
+                        else:
+                            setup_time_to_consume = trade_setup.get("setup_time")
+                            if setup_time_to_consume is not None:
+                                last_setup_time = setup_time_to_consume
+                                last_setup_time_ref[0] = setup_time_to_consume
+                            # A blocked setup is terminal: do not leave its
+                            # local pending state available for another order attempt.
+                            pending_setup = None
+                            trade_setup = None
+                        if trade_setup is None:
+                            elapsed = time_module.perf_counter() - loop_start_time
+                            remaining = LOOP_SECONDS - elapsed
+                            if remaining > 0:
+                                time_module.sleep(remaining)
+                            continue
+
+            print()
+            print("-" * 75)
+            print(
+                f"{Fore.GREEN if direction == 'BUY' else Fore.RED}"
+                f"VALID {direction} ENTRY"
+                f"{Style.RESET_ALL}"
+            )
+
+            print(
+                "Setup time :",
+                _broker_chart_time_text(trade_setup["setup_time"])
+            )
+
+            print(
+                "Entry time :",
+                _broker_chart_time_text(trade_setup["entry_time"])
+            )
+
+            print(
+                "Entry      :",
+                round(entry, DIGITS)
+            )
+
+            print(
+                "SL         :",
+                round(sl, DIGITS)
+            )
+
+            print(
+                "TP         :",
+                round(tp, DIGITS)
+            )
+
+            print(
+                "Risk       :",
+                round(
+                    trade_setup["risk"],
+                    DIGITS
+                )
+            )
+
+            print(
+                "Second     :",
+                round(
+                    trade_setup["second_entry"],
+                    DIGITS
+                )
+            )
+
+            print("-" * 75)
+
+            trade_lot = lot
+            if not USE_FIXED_LOT and not trade_setup.get("limit_order_update", False):
+                sizing_entry = float(trade_setup.get("limit_price", entry)) if trade_setup.get("limit_order", False) else float(entry)
+                trade_lot, _risk_pct, _tp_streak, _risk_cash = calculate_risk_based_lot(
+                    symbol, direction, sizing_entry, sl, lot, magic=MAGIC
+                )
+                if trade_lot is None:
+                    # The configured risk budget cannot be respected with
+                    # this broker's minimum lot/margin; consume this setup
+                    # rather than retrying and repeatedly logging it.
+                    setup_time_to_consume = trade_setup.get("setup_time")
+                    if setup_time_to_consume is not None:
+                        last_setup_time = setup_time_to_consume
+                    pending_setup = None
+                    trade_setup = None
+                    continue
+
+            if trade_setup.get("limit_order_update", False):
+                # The pending order already exists. Strategy has modified
+                # its price; keep the local second-entry calculations in
+                # sync with the new risk/TP, but do not place another order.
+                if USE_SECOND_ENTRY:
+                    second_setup = None
+                trade_setup = None
+
+            elif trade_setup.get("limit_order", False):
+                # Pending orders use the exact requested limit price. TP
+                # is derived from that price and the fixed SL, so it does
+                # not depend on a later market quote.
+                limit_price = float(trade_setup["limit_price"])
+                # Pending orders carry a safe initial TP; when filled, Meta.run
+                # reconciles TP against the actual MT5 position fill price.
+                Meta.SetExecutionBasedTP(
+                    enabled=True, tp_r=TP_R, signal_entry=limit_price
+                )
+
+                limit_wait_key = (
+                    "limit_price_wait",
+                    str(trade_setup.get("setup_time")),
+                    str(direction)
+                )
+                # Do not trust the 3-second cached health flag for execution.
+                # Obtain a fresh terminal/tick snapshot immediately before the
+                # pending-order request and validate both its age and price side.
+                fresh_tick_ok, execution_tick, execution_tick_age, execution_tick_reason = (
+                    _get_fresh_execution_tick(symbol)
+                )
+                execution_price_valid = (
+                    fresh_tick_ok
+                    and execution_tick is not None
+                    and (
+                        limit_price < float(execution_tick.ask)
+                        if direction == "BUY"
+                        else limit_price > float(execution_tick.bid)
+                    )
+                )
+                _sp2l_write_execution_diagnostic(
+                    symbol, "LIMIT_ORDER_PRECHECK",
+                    setup_time=trade_setup.get("setup_time"), direction=direction,
+                    entry_price=limit_price, tick=execution_tick,
+                    tick_age=execution_tick_age, tick_healthy=fresh_tick_ok,
+                    cached_tick_ok=_tick_ok, cached_tick_age=_tick_age,
+                    price_valid=execution_price_valid,
+                    reason=execution_tick_reason or (None if execution_price_valid else "LIMIT_PRICE_WRONG_SIDE"),
+                    throttle_key=(str(trade_setup.get("setup_time")), direction, "precheck"),
+                    throttle_seconds=1.0,
+                )
+                if not fresh_tick_ok:
+                    _log_state_once(
+                        ("limit_tick_wait", str(trade_setup.get("setup_time")), direction),
+                        f"{Fore.YELLOW}LIMIT ORDER WAITING | {direction} | fresh tick unavailable "
+                        f"({execution_tick_reason or 'unknown'}; age={execution_tick_age}) | setup retained for retry.{Style.RESET_ALL}"
+                    )
+                    trade_setup = None
+                    continue
+
+                if not execution_price_valid:
+                    _log_state_once(
+                        limit_wait_key,
+                        f"{Fore.YELLOW}LIMIT ORDER WAITING | {direction} | "
+                        f"price:{round(limit_price, DIGITS)} is temporarily on the wrong side of market; "
+                        f"setup retained for retry.{Style.RESET_ALL}"
+                    )
+                    trade_setup = None
+                    continue
+
+                _clear_state_log(limit_wait_key)
+                _clear_state_log(("limit_tick_wait", str(trade_setup.get("setup_time")), direction))
+                _sp2l_write_execution_diagnostic(
+                    symbol, "LIMIT_ORDER_SUBMIT_START",
+                    setup_time=trade_setup.get("setup_time"), direction=direction,
+                    entry_price=limit_price, tick=execution_tick,
+                    tick_age=execution_tick_age, tick_healthy=True,
+                    cached_tick_ok=_tick_ok, cached_tick_age=_tick_age,
+                    price_valid=True, elapsed_ms=round(strategy_elapsed_ms, 3),
+                )
+                meta_started = time_module.perf_counter()
+                result = Meta.run(
+                    symbol,
+                    direction == "BUY",
+                    direction == "SELL",
+                    trade_lot,
+                    tp,
+                    sl,
+                    MAGIC,
+                    stopLossPure=True,
+                    pending_action="place",
+                    pending_price=limit_price,
+                    pending_sl=sl,
+                    pending_tp=tp,
+                    pending_comment="SP2L Limit Entry",
+                )
+                meta_elapsed_ms = (time_module.perf_counter() - meta_started) * 1000.0
+                result_retcode = getattr(result, "retcode", None) if result is not None else None
+                _sp2l_write_execution_diagnostic(
+                    symbol, "LIMIT_ORDER_SUBMIT_RESULT",
+                    setup_time=trade_setup.get("setup_time"), direction=direction,
+                    entry_price=limit_price, tick=execution_tick,
+                    tick_age=execution_tick_age, tick_healthy=True,
+                    cached_tick_ok=_tick_ok, cached_tick_age=_tick_age,
+                    price_valid=True, elapsed_ms=round(meta_elapsed_ms, 3),
+                    result={
+                        "retcode": result_retcode,
+                        "comment": getattr(result, "comment", None) if result is not None else None,
+                        "order": getattr(result, "order", None) if result is not None else None,
+                        "ticket": getattr(result, "ticket", None) if result is not None else None,
+                        "request_id": getattr(result, "request_id", None) if result is not None else None,
+                    },
+                )
+                result_is_existing_order = (
+                    result is not None
+                    and hasattr(result, "ticket")
+                    and int(getattr(result, "magic", -1)) == int(MAGIC)
+                )
+                if result is not None and (
+                    result_retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED)
+                    or result_is_existing_order
+                ):
+                    pending_setup["limit_order_placed"] = True
+                    pending_setup["limit_order_ticket"] = int(result.order) if hasattr(result, "order") else (int(result.ticket) if hasattr(result, "ticket") else None)
+                    pending_setup["limit_price"] = limit_price
+                    if LIMIT_ORDER_PRICE_SOURCE == "PULLBACK_LOW":
+                        pending_setup["limit_reference_time"] = data.index[-2]
+                    else:
+                        pending_setup["limit_reference_time"] = pending_setup["setup_time"]
                     print(
-                        f"Second entry "
-                        f"{Fore.YELLOW}"
-                        f"position closed / "
-                        f"SL or TP hit "
-                        f"(magic:{SECOND_ENTRY_MAGIC})"
+                        f"{Fore.CYAN}LIMIT ORDER PLACED | "
+                        f"{direction} | price:{round(limit_price, DIGITS)} | "
+                        f"SL:{round(sl, DIGITS)} | TP:{round(tp, DIGITS)} | "
+                        f"ticket:{pending_setup["limit_order_ticket"]}"
+                        f"{Style.RESET_ALL}"
+                    )
+                else:
+                    # Do not consume a valid setup merely because Meta.run
+                    # returned None / an unaccepted result. Keep it alive;
+                    # Meta.run rechecks positions/orders before every retry,
+                    # preventing duplicate placement if the first request's
+                    # outcome was ambiguous.
+                    pending_setup["limit_order_placed"] = False
+                    pending_setup["limit_order_ticket"] = None
+                    pending_setup["limit_price"] = limit_price
+                    print(
+                        f"{Fore.YELLOW}LIMIT ORDER NOT CONFIRMED | setup retained for retry | "
+                        f"Meta result={result!r}"
                         f"{Style.RESET_ALL}"
                     )
 
-                # Keep the local flag synchronized with MT5.
-                second_order_placed = (
-                    second_position_exists
-                    or
-                    second_pending_exists
+                # Consume the pattern only after a confirmed pending order
+                # (or an already-existing matching order) was found.
+                if pending_setup is not None and pending_setup.get("limit_order_placed", False):
+                    last_setup_time = trade_setup["setup_time"]
+
+            else:
+                # Market-entry behavior remains protected by the original
+                # cached health gate; the relaxed gate applies to setup scanning
+                # and the Limit path only.
+                if not _tick_ok:
+                    _sp2l_write_execution_diagnostic(
+                        symbol, "MARKET_ORDER_BLOCKED_TICK_UNHEALTHY",
+                        setup_time=trade_setup.get("setup_time"),
+                        direction=direction, entry_price=trade_setup.get("entry"),
+                        cached_tick_ok=_tick_ok, cached_tick_age=_tick_age,
+                        reason=_mt5_last_health_error or "TICK_UNHEALTHY",
+                    )
+                    trade_setup = None
+                    continue
+                # TP is calculated by Meta at the actual executable
+                # Ask/Bid using the fixed SL and TP_R.
+                Meta.SetExecutionBasedTP(
+                    enabled=True,
+                    tp_r=TP_R,
+                    signal_entry=entry
                 )
 
-                # ---------------------------------------------
-                # SECOND ENTRY = PULLBACK + RECLAIM
-                #
-                # The second trade must NOT open merely because price
-                # reaches/crosses second_entry. First price must move
-                # through the second-entry level in the pullback
-                # direction, and only after that may a reclaim of the
-                # level trigger the market order.
-                #
-                # BUY  -> Ask must first go <= level, then reclaim > level.
-                # SELL -> Bid must first go >= level, then reclaim < level.
-                #
-                # The TP is exactly the first trade TP.
-                # ---------------------------------------------
-                if (
-                    second_setup is not None
-                    and
-                    not second_order_placed
-                    and
-                    not second_status
-                ):
+                Meta.run(
+                    symbol,
+                    buy,
+                    sell,
+                    trade_lot,
+                    tp,
+                    sl,
+                    MAGIC,
+                    stopLossPure=True
+                )
 
-                    second_direction = second_setup["direction"]
-                    second_entry = float(second_setup["entry"])
-                    second_sl = float(second_setup["sl"])
-                    second_tp = float(second_setup["tp"])
-                    if USE_FIXED_LOT:
-                        second_base_lot = lot
-                    else:
-                        second_base_lot, _second_risk_pct, _second_tp_streak, _second_risk_cash = calculate_risk_based_lot(
-                            symbol, second_direction, second_entry, second_sl, lot, magic=SECOND_ENTRY_MAGIC
-                        )
-                    second_volume = (
-                        None if second_base_lot is None
-                        else second_base_lot * SECOND_ENTRY_VOLUME_MULTIPLIER
+                # Mark the originating setup candle as consumed immediately.
+                last_setup_time = trade_setup["setup_time"]
+
+            # =================================================
+            # SECOND ENTRY SETUP
+            # =================================================
+
+            if USE_SECOND_ENTRY and not trade_setup.get("limit_order", False):
+
+                second_setup = {
+                    "direction": direction,
+                    "entry": trade_setup["second_entry"],
+                    "sl": sl,
+                    # The second trade must use exactly the same TP
+                    # level as the first trade. It is an absolute price,
+                    # not a new TP_R calculation from the second entry.
+                    # however, it'll update in meta by first entry new tp
+                    "tp": tp,
+                    "setup_time": trade_setup["setup_time"],
+                    "entry_time": trade_setup["entry_time"],
+                    "first_entry_lot": trade_lot
+                }
+
+                # A new second-entry setup starts with no pullback
+                # having occurred yet.
+                second_pullback_touched = False
+
+                print(
+                    f"{Fore.MAGENTA}"
+                    f"Second entry is ENABLED."
+                    f"{Style.RESET_ALL}"
+                )
+
+                print(
+                    "Second entry price:",
+                    round(
+                        second_setup["entry"],
+                        DIGITS
                     )
-                    if second_volume is None:
-                        print("SECOND ENTRY SKIPPED | dynamic risk budget cannot fit broker lot/margin constraints.")
-                        second_order_placed = True
-                        second_setup = None
-                        continue
+                )
 
-                    tick = mt5.symbol_info_tick(symbol)
+                print(
+                    "Second entry volume:",
+                    trade_lot * SECOND_ENTRY_VOLUME_MULTIPLIER
+                )
 
-                    if tick is not None:
+            trade_setup = None
 
-                        if second_direction == "BUY":
-                            trigger_price = float(tick.ask)
-                            second_buy = True
-                            second_sell = False
+        # =================================================
+        # MANAGE SECOND ENTRY ORDER / POSITION
+        #
+        # second_status is independent from the first-entry
+        # status. The second trade uses SECOND_ENTRY_MAGIC=9.
+        # =================================================
 
-                            # Step 1: price must actually pull back to
-                            # or below the second-entry level.
-                            if trigger_price <= second_entry:
-                                second_pullback_touched = True
+        if USE_SECOND_ENTRY:
 
-                            # Step 2: after the pullback has happened,
-                            # open only when price reclaims the level.
-                            second_triggered = (
-                                second_pullback_touched
-                                and
-                                trigger_price > second_entry
-                            )
+            (
+                second_position_exists,
+                second_row,
+                second_pending_exists,
+                second_pending_row
+            ) = get_second_trade_state(symbol)
+
+            # ---------------------------------------------
+            # Pending order -> active position
+            # ---------------------------------------------
+            if second_position_exists and not second_status:
+
+                second_status = True
+
+                print(
+                    f"{Fore.MAGENTA}"
+                    f"Second entry position is ACTIVE "
+                    f"(magic:{SECOND_ENTRY_MAGIC})"
+                    f"{Style.RESET_ALL}"
+                )
+
+            # ---------------------------------------------
+            # Active second position -> closed
+            # ---------------------------------------------
+            elif (
+                not second_position_exists
+                and second_status
+            ):
+
+                second_status = False
+                second_setup = None
+                second_order_placed = False
+                second_pullback_touched = False
+
+                print(
+                    f"Second entry "
+                    f"{Fore.YELLOW}"
+                    f"position closed / "
+                    f"SL or TP hit "
+                    f"(magic:{SECOND_ENTRY_MAGIC})"
+                    f"{Style.RESET_ALL}"
+                )
+
+            # Keep the local flag synchronized with MT5.
+            second_order_placed = (
+                second_position_exists
+                or
+                second_pending_exists
+            )
+
+            # ---------------------------------------------
+            # SECOND ENTRY = PULLBACK + RECLAIM
+            #
+            # The second trade must NOT open merely because price
+            # reaches/crosses second_entry. First price must move
+            # through the second-entry level in the pullback
+            # direction, and only after that may a reclaim of the
+            # level trigger the market order.
+            #
+            # BUY  -> Ask must first go <= level, then reclaim > level.
+            # SELL -> Bid must first go >= level, then reclaim < level.
+            #
+            # The TP is exactly the first trade TP.
+            # ---------------------------------------------
+            if (
+                second_setup is not None
+                and
+                not second_order_placed
+                and
+                not second_status
+            ):
+
+                second_direction = second_setup["direction"]
+                second_entry = float(second_setup["entry"])
+                second_sl = float(second_setup["sl"])
+                second_tp = float(second_setup["tp"])
+                if USE_FIXED_LOT:
+                    second_base_lot = lot
+                else:
+                    second_base_lot, _second_risk_pct, _second_tp_streak, _second_risk_cash = calculate_risk_based_lot(
+                        symbol, second_direction, second_entry, second_sl, lot, magic=SECOND_ENTRY_MAGIC
+                    )
+                second_volume = (
+                    None if second_base_lot is None
+                    else second_base_lot * SECOND_ENTRY_VOLUME_MULTIPLIER
+                )
+                if second_volume is None:
+                    print("SECOND ENTRY SKIPPED | dynamic risk budget cannot fit broker lot/margin constraints.")
+                    second_order_placed = True
+                    second_setup = None
+                    continue
+
+                tick = mt5.symbol_info_tick(symbol)
+
+                if tick is not None:
+
+                    if second_direction == "BUY":
+                        trigger_price = float(tick.ask)
+                        second_buy = True
+                        second_sell = False
+
+                        # Step 1: price must actually pull back to
+                        # or below the second-entry level.
+                        if trigger_price <= second_entry:
+                            second_pullback_touched = True
+
+                        # Step 2: after the pullback has happened,
+                        # open only when price reclaims the level.
+                        second_triggered = (
+                            second_pullback_touched
+                            and
+                            trigger_price > second_entry
+                        )
+                    else:
+                        trigger_price = float(tick.bid)
+                        second_buy = False
+                        second_sell = True
+
+                        # Step 1: price must actually pull back to
+                        # or above the second-entry level.
+                        if trigger_price >= second_entry:
+                            second_pullback_touched = True
+
+                        # Step 2: after the pullback has happened,
+                        # open only when price reclaims the level.
+                        second_triggered = (
+                            second_pullback_touched
+                            and
+                            trigger_price < second_entry
+                        )
+
+                    if second_triggered:
+
+                        print()
+                        print("-" * 75)
+                        print(
+                            f"{Fore.MAGENTA}"
+                            f"SECOND ENTRY TRIGGERED"
+                            f"{Style.RESET_ALL}"
+                        )
+                        print(
+                            "Second entry signal :",
+                            round(second_entry, DIGITS)
+                        )
+                        print(
+                            "Trigger Ask/Bid     :",
+                            round(trigger_price, DIGITS)
+                        )
+                        print(
+                            "Second entry SL     :",
+                            round(second_sl, DIGITS)
+                        )
+                        print(
+                            "First trade TP      :",
+                            round(second_tp, DIGITS)
+                        )
+                        print(
+                            "Second entry volume :",
+                            second_volume
+                        )
+                        print(
+                            "Magic               :",
+                            SECOND_ENTRY_MAGIC
+                        )
+
+
+                        # The second trade must NOT recalculate TP from
+                        # its actual fill. Meta receives the first
+                        # trade's absolute TP and keeps it unchanged.
+                        Meta.SetExecutionBasedTP(
+                            enabled=False
+                        )
+                        
+                        Meta.run(
+                            symbol,
+                            second_buy,
+                            second_sell,
+                            second_volume,
+                            second_tp,
+                            second_sl,
+                            SECOND_ENTRY_MAGIC,
+                            stopLossPure=True
+                        )
+
+                        # Re-check MT5 immediately so the local flag
+                        # is synchronized without waiting for another
+                        # strategy cycle.
+                        second_position_exists_after, _ = get_trade_state(
+                            symbol,
+                            SECOND_ENTRY_MAGIC
+                        )
+
+                        if second_position_exists_after:
+                            second_status = True
+                            second_order_placed = True
+                            second_setup = None
+                            second_pullback_touched = False
+                            
                         else:
-                            trigger_price = float(tick.bid)
-                            second_buy = False
-                            second_sell = True
-
-                            # Step 1: price must actually pull back to
-                            # or above the second-entry level.
-                            if trigger_price >= second_entry:
-                                second_pullback_touched = True
-
-                            # Step 2: after the pullback has happened,
-                            # open only when price reclaims the level.
-                            second_triggered = (
-                                second_pullback_touched
-                                and
-                                trigger_price < second_entry
-                            )
-
-                        if second_triggered:
-
-                            print()
-                            print("-" * 75)
                             print(
-                                f"{Fore.MAGENTA}"
-                                f"SECOND ENTRY TRIGGERED"
+                                f"{Fore.RED}"
+                                f"SECOND ENTRY NOT CONFIRMED "
+                                f"(magic:{SECOND_ENTRY_MAGIC})"
                                 f"{Style.RESET_ALL}"
                             )
-                            print(
-                                "Second entry signal :",
-                                round(second_entry, DIGITS)
-                            )
-                            print(
-                                "Trigger Ask/Bid     :",
-                                round(trigger_price, DIGITS)
-                            )
-                            print(
-                                "Second entry SL     :",
-                                round(second_sl, DIGITS)
-                            )
-                            print(
-                                "First trade TP      :",
-                                round(second_tp, DIGITS)
-                            )
-                            print(
-                                "Second entry volume :",
-                                second_volume
-                            )
-                            print(
-                                "Magic               :",
-                                SECOND_ENTRY_MAGIC
-                            )
-
-
-                            # The second trade must NOT recalculate TP from
-                            # its actual fill. Meta receives the first
-                            # trade's absolute TP and keeps it unchanged.
-                            Meta.SetExecutionBasedTP(
-                                enabled=False
-                            )
-                            
-                            Meta.run(
-                                symbol,
-                                second_buy,
-                                second_sell,
-                                second_volume,
-                                second_tp,
-                                second_sl,
-                                SECOND_ENTRY_MAGIC,
-                                stopLossPure=True
-                            )
-
-                            # Re-check MT5 immediately so the local flag
-                            # is synchronized without waiting for another
-                            # strategy cycle.
-                            second_position_exists_after, _ = get_trade_state(
-                                symbol,
-                                SECOND_ENTRY_MAGIC
-                            )
-
-                            if second_position_exists_after:
-                                second_status = True
-                                second_order_placed = True
-                                second_setup = None
-                                second_pullback_touched = False
-                                
-                            else:
-                                print(
-                                    f"{Fore.RED}"
-                                    f"SECOND ENTRY NOT CONFIRMED "
-                                    f"(magic:{SECOND_ENTRY_MAGIC})"
-                                    f"{Style.RESET_ALL}"
-                                )
 
         # -------------------------------------------------------------
     # 0.5-second polling with compensated sleep.
@@ -5277,3 +7033,23 @@ while True:
 
     if remaining > 0:
         time_module.sleep(remaining)
+
+    if _shutdown_requested:
+        break
+
+# Graceful Ctrl+C shutdown: checkpoint/reporting runs only after the current
+# strategy cycle has completed, never inside the signal handler.
+if _shutdown_requested:
+    print()
+    print(f"{Fore.YELLOW}SHUTDOWN REQUESTED | Please wait; saving MONITOR_ONLY statistics...{Style.RESET_ALL}")
+    try:
+        saved = _monitor_only_save_checkpoint("CTRL_C")
+        if saved:
+            print(f"{Fore.GREEN}MONITOR_ONLY CHECKPOINT SAVED | MAGIC {MAGIC}{Style.RESET_ALL}")
+        else:
+            print(f"{Fore.YELLOW}MONITOR_ONLY CHECKPOINT NOT REQUIRED OR NOT SAVED{Style.RESET_ALL}")
+    except BaseException as exc:
+        print(f"{Fore.RED}MONITOR_ONLY CHECKPOINT FAILED | {exc}{Style.RESET_ALL}")
+    print(f"{Fore.YELLOW}Bot stopped safely.{Style.RESET_ALL}")
+
+mt5.shutdown()

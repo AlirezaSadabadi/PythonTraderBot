@@ -6,7 +6,64 @@ from colorama import init as colorama_init
 from colorama import Fore
 from colorama import Style
 import time
+import os
 from TelegramBot import TeleBot
+
+__version__ = "8.3.38"
+__status__ = "Pending-order execution timing diagnostics"
+
+
+# MT5 timestamps on this broker are exposed using broker-chart wall time
+# encoded as Unix seconds. Detect the current broker-vs-UTC offset from a fresh
+# tick at startup; keep all strategy/dataframe timestamps in true UTC.
+_BROKER_UTC_OFFSET_SECONDS = 0
+_BROKER_UTC_OFFSET_DETECTED = False
+_BROKER_UTC_OFFSET_LAST_CHECK = None
+
+
+def _broker_offset_text(offset_seconds=None):
+    offset_seconds = _BROKER_UTC_OFFSET_SECONDS if offset_seconds is None else int(offset_seconds)
+    sign = "+" if offset_seconds >= 0 else "-"
+    minutes = abs(offset_seconds) // 60
+    return f"UTC{sign}{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _broker_chart_now_text():
+    """Current broker/chart wall time for user-facing logs; internal clock stays UTC."""
+    broker_now = datetime.now(timezone.utc) + timedelta(seconds=_BROKER_UTC_OFFSET_SECONDS)
+    return f"{broker_now.strftime('%Y-%m-%d %H:%M:%S')} ({_broker_offset_text()})"
+
+
+def _print_log_block(*lines):
+    """Write a complete multi-line log event in one stdout operation."""
+    print("\n".join(str(line) for line in lines), flush=True)
+
+
+# Deduplicate repeated polling logs for the same unsafe SL/TP proposal.
+# The actual broker-safety checks and modification attempts are never skipped.
+_MODIFY_SLTP_UNSAFE_LOG_KEYS = set()
+_MODIFY_SLTP_UNSAFE_LOG_KEYS_MAX = 5000
+
+def _modify_sltp_unsafe_log_once(position_ticket, desired_sl, desired_tp, stops_level):
+    key = (int(position_ticket), round(float(desired_sl or 0.0), 8),
+           round(float(desired_tp or 0.0), 8))
+    if key in _MODIFY_SLTP_UNSAFE_LOG_KEYS:
+        return
+    if len(_MODIFY_SLTP_UNSAFE_LOG_KEYS) >= _MODIFY_SLTP_UNSAFE_LOG_KEYS_MAX:
+        _MODIFY_SLTP_UNSAFE_LOG_KEYS.clear()
+    _MODIFY_SLTP_UNSAFE_LOG_KEYS.add(key)
+    print(
+        f"Meta.ModifyPositionSLTP: ticket {position_ticket}: requested SL/TP is not safely modifiable "
+        f"at current price (stops_level={stops_level}); keeping existing levels. "
+        f"Repeated notices for this same target are suppressed; modification will be retried."
+    )
+
+def _clear_modify_sltp_unsafe_logs(position_ticket):
+    ticket = int(position_ticket)
+    _MODIFY_SLTP_UNSAFE_LOG_KEYS.difference_update(
+        key for key in tuple(_MODIFY_SLTP_UNSAFE_LOG_KEYS) if key[0] == ticket
+    )
+
 
 class Meta:
     
@@ -28,6 +85,9 @@ class Meta:
     newTpCache = 0
     # Position tickets already processed by the pending-fill TP reconciler.
     updatedFillTickets = set()
+    # Cache only historical reconciliation for 15 seconds (live positions/orders
+    # are queried on every call). This avoids repeated history scans in the 0.5s loop.
+    pendingHistoryCache = {}
 
     def SetExecutionBasedTP(enabled=False, tp_r=1.0, signal_entry=None):
         Meta.executionBasedTP = enabled
@@ -114,22 +174,24 @@ class Meta:
                 int(position.ticket), symbol, sl=current_sl, tp=new_tp
             )
 
-            print("========== REAL FILL TP UPDATE =========")
-            print("Symbol          :", symbol)
-            print("Direction       :", "BUY" if buy else "SELL")
-            print("Position Ticket :", position.ticket)
-            print("Signal Entry    :", "N/A" if signal_entry is None else signal_entry)
-            print("Actual Fill     :", fill_price)
-            print("Slippage        :", "N/A" if slippage is None else slippage)
-            print("SL              :", current_sl)
-            print("Old TP          :", fallback_tp)
-            print("TP_R            :", Meta.executionTP_R)
-            print("New TP          :", new_tp)
-            print("Real Risk       :", risk_distance)
-            print("Real Reward     :", abs(new_tp - fill_price))
-            print("Real RR         :", abs(new_tp - fill_price) / abs(fill_price - current_sl))
-            print("Update Result   :", "None" if result is None else result.comment)
-            print("==========================================")
+            _print_log_block(
+                f"========== REAL FILL TP UPDATE | PID:{os.getpid()} =========",
+                f"Symbol          : {symbol}",
+                f"Direction       : {'BUY' if buy else 'SELL'}",
+                f"Position Ticket : {position.ticket}",
+                f"Signal Entry    : {'N/A' if signal_entry is None else signal_entry}",
+                f"Actual Fill     : {fill_price}",
+                f"Slippage        : {'N/A' if slippage is None else slippage}",
+                f"SL              : {current_sl}",
+                f"Old TP          : {fallback_tp}",
+                f"TP_R            : {Meta.executionTP_R}",
+                f"New TP          : {new_tp}",
+                f"Real Risk       : {risk_distance}",
+                f"Real Reward     : {abs(new_tp - fill_price)}",
+                f"Real RR         : {abs(new_tp - fill_price) / abs(fill_price - current_sl)}",
+                f"Update Result   : {'None' if result is None else result.comment}",
+                "==========================================",
+            )
 
             return result
 
@@ -139,6 +201,128 @@ class Meta:
             if Meta.teleBotMessage:
                 TeleBot().SendMessage(exceptMessage)
             return None
+
+    def InitializeBrokerTimeOffset(symbol="XAUUSD", max_tick_age_seconds=180):
+        """Detect MT5's broker-chart timestamp offset from a fresh live tick.
+
+        Only the requested trading symbol is used. If its market is closed or
+        its tick is stale, return False silently; the caller may retry later.
+        A successful detection is logged once.
+        """
+        global _BROKER_UTC_OFFSET_SECONDS
+        global _BROKER_UTC_OFFSET_DETECTED, _BROKER_UTC_OFFSET_LAST_CHECK
+
+        _BROKER_UTC_OFFSET_LAST_CHECK = datetime.now(timezone.utc)
+        try:
+            # Never use another instrument as a clock reference. The offset
+            # must come from the actual configured trading symbol (XAUUSD).
+            candidate_symbols = [symbol]
+            now_epoch = time.time()
+            selected = None
+            diagnostics = []
+            for candidate_symbol in candidate_symbols:
+                tick = mt5.symbol_info_tick(candidate_symbol)
+                if tick is None:
+                    diagnostics.append(f"{candidate_symbol}: no tick")
+                    continue
+
+                tick_time_msc = int(getattr(tick, "time_msc", 0) or 0)
+                if tick_time_msc <= 0:
+                    diagnostics.append(f"{candidate_symbol}: invalid time_msc")
+                    continue
+
+                tick_epoch = tick_time_msc / 1000.0
+                raw_difference = tick_epoch - now_epoch
+                candidate_offset = int(round(raw_difference / 900.0) * 900)
+                corrected_tick_age = now_epoch - (tick_epoch - candidate_offset)
+
+                if abs(candidate_offset) > 14 * 3600:
+                    diagnostics.append(f"{candidate_symbol}: unreasonable offset {candidate_offset}s")
+                    continue
+                if corrected_tick_age < -5 or corrected_tick_age > max_tick_age_seconds:
+                    diagnostics.append(
+                        f"{candidate_symbol}: corrected tick age {corrected_tick_age:.1f}s"
+                    )
+                    continue
+
+                selected = (candidate_offset, corrected_tick_age, candidate_symbol)
+                break
+
+            if selected is None:
+                raise RuntimeError("No fresh tick suitable for offset detection (" + "; ".join(diagnostics) + ")")
+
+            _BROKER_UTC_OFFSET_SECONDS, corrected_tick_age, detected_symbol = selected
+            _BROKER_UTC_OFFSET_DETECTED = True
+            print(
+                f"BROKER TIME OFFSET DETECTED | {_broker_offset_text()} | "
+                f"source={detected_symbol} | tick_age={max(0.0, corrected_tick_age):.1f}s"
+            )
+            return True
+        except Exception:
+            # A closed market / unavailable fresh tick is an expected waiting
+            # state. The health checker retries every 3 seconds and logs the
+            # unhealthy state once; do not print an error on every retry.
+            _BROKER_UTC_OFFSET_DETECTED = False
+            return False
+
+    def GetBrokerOffsetSeconds():
+        return int(_BROKER_UTC_OFFSET_SECONDS)
+
+    def IsBrokerOffsetDetected():
+        return bool(_BROKER_UTC_OFFSET_DETECTED)
+
+    def GetFreshTickAgeSeconds(tick_time_msc, max_age_seconds=15.0, now_epoch=None):
+        """Return a validated age for an MT5 tick, tolerating UTC or broker-wall epochs.
+
+        MT5 integrations can expose tick epochs that differ by the broker's
+        chart offset. Test both interpretations and accept only an age that is
+        not materially in the future and is within the requested freshness
+        window. This keeps chart-time formatting separate from feed freshness.
+        Returns (age_seconds, interpretation) or (None, reason).
+        """
+        try:
+            tick_epoch = int(tick_time_msc or 0) / 1000.0
+            if tick_epoch <= 0:
+                return None, "INVALID_TICK_TIME"
+            now_value = time.time() if now_epoch is None else float(now_epoch)
+            candidates = [(now_value - tick_epoch, "UTC_EPOCH")]
+            if _BROKER_UTC_OFFSET_DETECTED:
+                candidates.append((now_value - (tick_epoch - _BROKER_UTC_OFFSET_SECONDS), "BROKER_OFFSET_CORRECTED"))
+            valid = [
+                (age, basis) for age, basis in candidates
+                if -5.0 <= age <= float(max_age_seconds)
+            ]
+            if valid:
+                age, basis = min(valid, key=lambda item: abs(item[0]))
+                return max(0.0, age), basis
+            age, basis = min(candidates, key=lambda item: abs(item[0]))
+            if age < -5.0:
+                return None, f"TICK_TIMESTAMP_IN_FUTURE ({basis}; age={age:.1f}s)"
+            return None, f"TICK_STALE ({basis}; age={age:.1f}s)"
+        except Exception as exc:
+            return None, f"TICK_AGE_ERROR ({type(exc).__name__}: {exc})"
+
+    def GetBrokerTimezone():
+        offset = int(_BROKER_UTC_OFFSET_SECONDS)
+        return timezone(timedelta(seconds=offset), name=_broker_offset_text(offset))
+
+    def BrokerChartTimeText(value, include_timezone=False):
+        """Format a UTC timestamp using the detected current broker offset."""
+        if value is None:
+            return "UNKNOWN"
+        try:
+            if hasattr(value, "to_pydatetime"):
+                value = value.to_pydatetime()
+            if not isinstance(value, datetime):
+                value = pd.Timestamp(value).to_pydatetime()
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            broker_value = value.astimezone(timezone.utc) + timedelta(seconds=_BROKER_UTC_OFFSET_SECONDS)
+            fmt = "%Y-%m-%d %H:%M:%S"
+            result = broker_value.strftime(fmt)
+            return f"{result} {_broker_offset_text()}" if include_timezone else result
+        except Exception:
+            return str(value)
 
     def __init__(self) -> None:
         try:                
@@ -165,17 +349,24 @@ class Meta:
             print("Your fromDate is not a correct format")
 
     def GetRates(symbol="BITCOIN", number_of_data = 10000, timeFrame=mt5.TIMEFRAME_D1, fromDate = None):
+        # Shift the request into MT5 broker-chart epoch, then normalize the
+        # returned broker-wall timestamps back to true UTC for strategy logic.
         if fromDate is None:
-            #متاتریدر در تایم روسیه است و بنابراین پارامتر فرام دیت باید دو یا سه ساعت جلوتر از
-            # ساعت جهانی تنظیم شود
-            # فعلا ۲ ساعت است اما قبلا ۳ ساعت اختلاف هم دیده بودم برای همین ۳ میذارم
-            # که در حقیقت ۲ ساعت هم پوشش میده
-            fromDate=datetime.now(timezone.utc)+timedelta(hours=3)
-        if type(fromDate).__name__=='str':
-            fromDate= Meta.ConvertStringToDatetime(fromDate)
+            fromDate = datetime.now(timezone.utc)
+        elif isinstance(fromDate, str):
+            fromDate = Meta.ConvertStringToDatetime(fromDate)
+            if fromDate is not None:
+                fromDate = fromDate.replace(tzinfo=timezone.utc)
+        elif fromDate.tzinfo is None:
+            # Naive caller-supplied datetimes are interpreted as UTC.
+            fromDate = fromDate.replace(tzinfo=timezone.utc)
+        else:
+            fromDate = fromDate.astimezone(timezone.utc)
+        request_epoch = fromDate.timestamp() + _BROKER_UTC_OFFSET_SECONDS
+        mt5_from_date = datetime.fromtimestamp(request_epoch, tz=timezone.utc)
         df = pd.DataFrame()
         try:
-            rates = mt5.copy_rates_from(symbol, timeFrame, fromDate, number_of_data)
+            rates = mt5.copy_rates_from(symbol, timeFrame, mt5_from_date, number_of_data)
         except BaseException as e:
                 exceptMessage = f"An exception has occurred in Meta.GetRates: {str(e)}"
                 print(exceptMessage)
@@ -183,18 +374,33 @@ class Meta:
                     TeleBot().SendMessage(exceptMessage)
         else:
             df = pd.DataFrame(rates)
-            df["time"] = pd.to_datetime(df["time"], unit="s")    
-            df = df.set_index("time")    
+            # MT5 returned epoch represents broker-chart wall time on the
+            # tested terminal. Normalize it to true UTC; retain naive-UTC index
+            # compatibility for existing SP2L calculations.
+            df["time"] = pd.to_datetime(
+                df["time"] - _BROKER_UTC_OFFSET_SECONDS,
+                unit="s", utc=True
+            ).dt.tz_localize(None)
+            df = df.set_index("time")
         return df
     
     def GetTicks(symbol="BITCOIN", number_of_data = 10000, fromDate=None):
+        # Tick requests use the same UTC convention as GetRates.
         if fromDate is None:
-            fromDate = datetime.now(timezone.utc)+timedelta(hours=2)
-        if type(fromDate)=='str':
-            fromDate= Meta.ConvertStringToDatetime(fromDate)
+            fromDate = datetime.now(timezone.utc)
+        elif isinstance(fromDate, str):
+            fromDate = Meta.ConvertStringToDatetime(fromDate)
+            if fromDate is not None:
+                fromDate = fromDate.replace(tzinfo=timezone.utc)
+        elif fromDate.tzinfo is None:
+            fromDate = fromDate.replace(tzinfo=timezone.utc)
+        else:
+            fromDate = fromDate.astimezone(timezone.utc)
+        request_epoch = fromDate.timestamp() + _BROKER_UTC_OFFSET_SECONDS
+        mt5_from_date = datetime.fromtimestamp(request_epoch, tz=timezone.utc)
         df = pd.DataFrame()
         try:
-            ticks = mt5.copy_ticks_from(symbol, fromDate, number_of_data,  mt5.COPY_TICKS_ALL)
+            ticks = mt5.copy_ticks_from(symbol, mt5_from_date, number_of_data, mt5.COPY_TICKS_ALL)
         except BaseException as e:
                 exceptMessage = f"An exception has occurred in Meta.GetTicks: {str(e)}"
                 print(exceptMessage)
@@ -202,8 +408,14 @@ class Meta:
                     TeleBot().SendMessage(exceptMessage)
         else:
             df = pd.DataFrame(ticks)
-            df["time"] = pd.to_datetime(df["time"], unit="s")    
-            df = df.set_index("time")    
+            # Normalize broker-chart epoch values to true UTC.
+            df["time"] = pd.to_datetime(
+                df["time"] - _BROKER_UTC_OFFSET_SECONDS,
+                unit="s", utc=True
+            ).dt.tz_localize(None)
+            if "time_msc" in df.columns:
+                df["time_msc"] = df["time_msc"] - (_BROKER_UTC_OFFSET_SECONDS * 1000)
+            df = df.set_index("time")
         return df
     
     def FindFillingMode(symbol):
@@ -303,35 +515,44 @@ class Meta:
                 "type_time": mt5.ORDER_TIME_GTC,
             }
 
-            print(
-                "PENDING ORDER SEND |",
-                f"symbol={symbol} type={order_type} volume={lot} price={price} ",
-                f"SL={sl} TP={tp} magic={magic} type_time={request['type_time']}"
+            send_log = (
+                "PENDING ORDER SEND | "
+                f"symbol={symbol} type={order_type} volume={lot} price={price} "
+                f"SL={sl} TP={tp} magic={magic} pid={os.getpid()} type_time={request['type_time']}"
             )
+            order_send_started = time.perf_counter()
             result = mt5.order_send(request)
+            order_send_elapsed_ms = (time.perf_counter() - order_send_started) * 1000.0
+            send_log += (
+                f" | chart_time={_broker_chart_now_text()}"
+                f" | order_send_elapsed_ms={order_send_elapsed_ms:.3f}"
+            )
 
             if result is None:
                 try:
                     api_error = mt5.last_error()
                 except Exception as last_error_exc:
                     api_error = f"last_error() raised: {last_error_exc!r}"
-                print("PENDING ORDER_SEND RETURNED NONE | last_error=", repr(api_error))
-            else:
-                print(
-                    "PENDING ORDER_SEND RESULT |",
-                    f"retcode={getattr(result, 'retcode', None)} | ",
-                    f"comment={getattr(result, 'comment', None)!r} | ",
-                    f"order={getattr(result, 'order', None)} | ",
-                    f"request_id={getattr(result, 'request_id', None)}"
+                _print_log_block(
+                    send_log,
+                    f"PENDING ORDER_SEND RETURNED NONE | last_error={api_error!r}",
                 )
-                print("Pending order: ", getattr(result, "comment", "N/A"))
+            else:
+                result_lines = [
+                    send_log,
+                    "PENDING ORDER_SEND RESULT | "
+                    f"retcode={getattr(result, 'retcode', None)} | "
+                    f"comment={getattr(result, 'comment', None)!r} | "
+                    f"order={getattr(result, 'order', None)} | "
+                    f"request_id={getattr(result, 'request_id', None)}",
+                    f"Pending order: {getattr(result, 'comment', 'N/A')}",
+                ]
                 if hasattr(result, "request"):
-                    print(
-                        "price:", result.request.price,
-                        "SL:", result.request.sl,
-                        "TP:", result.request.tp,
-                        "magic:", magic
+                    result_lines.append(
+                        f"price: {result.request.price} | SL: {result.request.sl} | "
+                        f"TP: {result.request.tp} | magic: {magic}"
                     )
+                _print_log_block(*result_lines)
 
             return result
 
@@ -505,15 +726,14 @@ class Meta:
                 "price": askPrice,
                 "deviation": 10,               
                 "sl": sl, 
-                "tp": tp,
                 "magic": magic,
                 "comment": comment,
                 "type_filling": filling_type,
                 "type_time": mt5.ORDER_TIME_GTC}
 
                 #برای بعضی از استراتژی ها تیک پروفیت می گذارم
-                # if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
-                #     request['tp']=tp
+                if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
+                    request['tp']=tp
 
                 # It's for second entry that must exactly as same as firt entry tp
                 if magic == 9 and Meta.newTpCache != 0:
@@ -596,14 +816,13 @@ class Meta:
                 "price": bidPrice,
                 "deviation": 10,                
                 "sl": sl, 
-                "tp": tp,
                 "magic": magic,
                 "comment": comment,
                 "type_filling": filling_type,
                 "type_time": mt5.ORDER_TIME_GTC}
 
-                # if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
-                #     request['tp']=tp
+                if magic == 5 or magic == 1000 or magic==4 or magic==6 or magic == 7 or magic == 8 or magic == 9:
+                    request['tp']=tp
 
                 # It's for second entry that must exactly as same as firt entry tp
                 if magic == 9 and Meta.newTpCache != 0:
@@ -998,9 +1217,8 @@ class Meta:
                 # If no safe level can be changed, don't submit a request that
                 # is known to fail or silently increase risk.
                 if candidate_sl == old_sl and candidate_tp == old_tp:
-                    print(
-                        f"Meta.ModifyPositionSLTP: ticket {position_ticket}: requested SL/TP is not safely modifiable "
-                        f"at current price (stops_level={stops_level}); keeping existing levels."
+                    _modify_sltp_unsafe_log_once(
+                        position_ticket, desired_sl, desired_tp, stops_level
                     )
                     return None
 
@@ -1018,6 +1236,7 @@ class Meta:
                     mt5.TRADE_RETCODE_DONE,
                     getattr(mt5, "TRADE_RETCODE_NO_CHANGES", 10025),
                 ):
+                    _clear_modify_sltp_unsafe_logs(position_ticket)
                     print(
                         "Position SL/TP modified:", last_result.comment,
                         "ticket:", position_ticket,
@@ -1122,7 +1341,8 @@ class Meta:
         stopLossWithAtr=False, stopLossPure=False,
         pending_action=None, pending_ticket=None, pending_price=None,
         pending_sl=None, pending_tp=None, pending_comment="SP2L Limit Entry",
-        position_action=None, position_ticket=None, position_sl=None, position_tp=None
+        position_action=None, position_ticket=None, position_sl=None, position_tp=None,
+        pending_setup_time=None
     ):
         """Central execution gateway for market and pending orders.
 
@@ -1184,8 +1404,19 @@ class Meta:
                     print(f"Meta.run: unsupported pending_action={pending_action!r}")
                     return None
 
+                pending_dispatch_started = time.perf_counter()
                 positions = mt5.positions_get(symbol=symbol)
                 orders = mt5.orders_get(symbol=symbol)
+                pending_state_query_elapsed_ms = (time.perf_counter() - pending_dispatch_started) * 1000.0
+                if pending_action == "place":
+                    print(
+                        "PENDING DISPATCH TIMING | "
+                        f"symbol={symbol} magic={magic} "
+                        f"positions_orders_query_ms={pending_state_query_elapsed_ms:.3f} "
+                        f"positions_count={len(positions) if positions is not None else 'ERROR'} "
+                        f"orders_count={len(orders) if orders is not None else 'ERROR'} "
+                        f"chart_time={_broker_chart_now_text()}"
+                    )
                 # None means the MT5 query failed (an empty tuple means no items).
                 # Fail closed rather than risk duplicate entries or unsafe cancellation.
                 if positions is None or orders is None:
@@ -1198,14 +1429,166 @@ class Meta:
                 matching_orders = [o for o in orders if int(getattr(o, "magic", -1)) == int(magic)]
 
                 if pending_action == "state":
-                    # Explicit state query used by SP2L pending-order lifecycle.
-                    # query_ok is always True here because failed MT5 queries are
-                    # rejected above; callers must never interpret a query failure
-                    # as "no order/no position".
+                    # Reconcile live state first, then broker history when both
+                    # live snapshots are empty. A ticket-only history lookup can
+                    # occasionally return an empty result even though the order
+                    # is present in the account history, so use a date-range
+                    # fallback and filter by ticket + symbol + magic.
+                    historical_fill = False
+                    historical_terminal = False
+                    historical_state = None
+                    history_checked = False
+                    history_order_found = False
+                    history_deal_count = 0
+                    history_source = "not_needed"
+                    history_error = None
+
+                    if pending_ticket is not None and not matching_positions and not matching_orders:
+                        cache_key = (str(symbol), int(magic), int(pending_ticket))
+                        now_ts = time.time()
+                        cached = Meta.pendingHistoryCache.get(cache_key)
+                        if cached and (now_ts - cached.get("checked_at", 0.0)) < 15.0:
+                            history_result = dict(cached.get("result", {}))
+                            history_source = "cache"
+                        else:
+                            history_orders = None
+                            history_deals = None
+                            history_orders_query_ok = False
+                            history_deals_query_ok = False
+                            matching_history_orders = []
+                            matching_history_deals = []
+                            try:
+                                history_orders = mt5.history_orders_get(ticket=int(pending_ticket))
+                                history_deals = mt5.history_deals_get(ticket=int(pending_ticket))
+                                history_orders_query_ok = history_orders is not None
+                                history_deals_query_ok = history_deals is not None
+                                if history_orders is not None:
+                                    matching_history_orders = [
+                                        h for h in history_orders
+                                        if int(getattr(h, "ticket", -1)) == int(pending_ticket)
+                                        and int(getattr(h, "magic", magic)) == int(magic)
+                                        and str(getattr(h, "symbol", symbol)) == str(symbol)
+                                    ]
+                                if history_deals is not None:
+                                    matching_history_deals = [
+                                        d for d in history_deals
+                                        if int(getattr(d, "order", -1)) == int(pending_ticket)
+                                        and int(getattr(d, "magic", magic)) == int(magic)
+                                        and str(getattr(d, "symbol", symbol)) == str(symbol)
+                                    ]
+                                history_source = "ticket"
+
+                                # If ticket lookup is empty or failed, search only
+                                # from shortly before this setup was created. This
+                                # avoids downloading/scanning an unnecessarily large
+                                # 30-day account history window.
+                                if not matching_history_orders or history_deals is None or not matching_history_deals:
+                                    date_to = datetime.now(timezone.utc) + timedelta(seconds=2)
+                                    if pending_setup_time is not None:
+                                        setup_dt = pd.to_datetime(pending_setup_time, utc=True, errors="coerce")
+                                        if pd.notna(setup_dt):
+                                            date_from = setup_dt.to_pydatetime() - timedelta(minutes=5)
+                                        else:
+                                            date_from = date_to - timedelta(days=2)
+                                    else:
+                                        # Compatibility fallback for older callers
+                                        # that do not provide the setup timestamp.
+                                        date_from = date_to - timedelta(days=2)
+                                    if not matching_history_orders:
+                                        range_orders = mt5.history_orders_get(date_from, date_to)
+                                        if range_orders is not None:
+                                            history_orders_query_ok = True
+                                            matching_history_orders = [
+                                                h for h in range_orders
+                                                if int(getattr(h, "ticket", -1)) == int(pending_ticket)
+                                                and int(getattr(h, "magic", magic)) == int(magic)
+                                                and str(getattr(h, "symbol", symbol)) == str(symbol)
+                                            ]
+                                    if not matching_history_deals:
+                                        range_deals = mt5.history_deals_get(date_from, date_to)
+                                        if range_deals is not None:
+                                            history_deals_query_ok = True
+                                            matching_history_deals = [
+                                                d for d in range_deals
+                                                if int(getattr(d, "order", -1)) == int(pending_ticket)
+                                                and int(getattr(d, "magic", magic)) == int(magic)
+                                                and str(getattr(d, "symbol", symbol)) == str(symbol)
+                                            ]
+                                    history_source = "ticket+date_range"
+
+                                history_checked = history_orders_query_ok and history_deals_query_ok
+                                if matching_history_deals:
+                                    historical_fill = True
+                                    history_deal_count = len(matching_history_deals)
+                                if matching_history_orders:
+                                    history_order_found = True
+                                    # There should normally be one order row per
+                                    # ticket. Use the latest setup/update record.
+                                    latest_order = max(
+                                        matching_history_orders,
+                                        key=lambda h: int(getattr(h, "time_done", 0) or getattr(h, "time_setup", 0) or 0)
+                                    )
+                                    historical_state = int(getattr(latest_order, "state", -1))
+                                    filled_state = getattr(mt5, "ORDER_STATE_FILLED", 4)
+                                    terminal_states = {
+                                        filled_state,
+                                        getattr(mt5, "ORDER_STATE_CANCELED", 2),
+                                        getattr(mt5, "ORDER_STATE_REJECTED", 5),
+                                        getattr(mt5, "ORDER_STATE_EXPIRED", 6),
+                                    }
+                                    historical_terminal = historical_state in terminal_states
+                                    if historical_state == filled_state:
+                                        historical_fill = True
+                                history_result = {
+                                    "history_checked": history_checked,
+                                    "historical_fill": historical_fill,
+                                    "historical_terminal": historical_terminal,
+                                    "historical_state": historical_state,
+                                    "history_order_found": history_order_found,
+                                    "history_deal_count": history_deal_count,
+                                    "history_source": history_source,
+                                    "history_error": history_error,
+                                }
+                            except BaseException as history_exc:
+                                # A history-query problem is not evidence of a
+                                # cancel/expiry. Keep the state unresolved.
+                                history_error = f"{type(history_exc).__name__}: {history_exc}"
+                                history_result = {
+                                    "history_checked": False,
+                                    "historical_fill": False,
+                                    "historical_terminal": False,
+                                    "historical_state": None,
+                                    "history_order_found": False,
+                                    "history_deal_count": 0,
+                                    "history_source": history_source,
+                                    "history_error": history_error,
+                                }
+                            Meta.pendingHistoryCache[cache_key] = {
+                                "checked_at": now_ts,
+                                "result": dict(history_result),
+                            }
+
+                        history_checked = bool(history_result.get("history_checked", False))
+                        historical_fill = bool(history_result.get("historical_fill", False))
+                        historical_terminal = bool(history_result.get("historical_terminal", False))
+                        historical_state = history_result.get("historical_state")
+                        history_order_found = bool(history_result.get("history_order_found", False))
+                        history_deal_count = int(history_result.get("history_deal_count", 0) or 0)
+                        history_source = history_result.get("history_source", history_source)
+                        history_error = history_result.get("history_error")
+
                     return {
                         "query_ok": True,
                         "position": matching_positions[0] if matching_positions else None,
                         "order": matching_orders[0] if matching_orders else None,
+                        "history_checked": history_checked,
+                        "historical_fill": historical_fill,
+                        "historical_terminal": historical_terminal,
+                        "historical_state": historical_state,
+                        "history_order_found": history_order_found,
+                        "history_deal_count": history_deal_count,
+                        "history_source": history_source,
+                        "history_error": history_error,
                     }
 
                 if pending_action == "has_position":
@@ -1242,10 +1625,21 @@ class Meta:
                     if pending_price is None or pending_sl is None or pending_tp is None:
                         print("Meta.run: place requires pending_price, pending_sl, and pending_tp.")
                         return None
-                    return Meta.PlacePendingOrder(
+                    place_started = time.perf_counter()
+                    place_result = Meta.PlacePendingOrder(
                         symbol, lot, bool(buy), bool(sell), float(pending_price),
                         float(pending_sl), float(pending_tp), magic, pending_comment
                     )
+                    print(
+                        "PENDING DISPATCH COMPLETE | "
+                        f"symbol={symbol} magic={magic} "
+                        f"total_place_path_ms={(time.perf_counter() - pending_dispatch_started) * 1000.0:.3f} "
+                        f"place_function_ms={(time.perf_counter() - place_started) * 1000.0:.3f} "
+                        f"result_retcode={getattr(place_result, 'retcode', None) if place_result is not None else None} "
+                        f"result_order={getattr(place_result, 'order', None) if place_result is not None else None} "
+                        f"chart_time={_broker_chart_now_text()}"
+                    )
+                    return place_result
 
                 # For modify/cancel, require the exact ticket to belong to this
                 # symbol and magic. Never cancel/modify a different strategy's order.
@@ -1329,7 +1723,7 @@ class Meta:
                 if result != None:
                     after = mt5.account_info().balance
                     print("-"*75)
-                    print("Date: ", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "\tSYMBOL:", symbol)
+                    print("Date: ", _broker_chart_now_text(), "\tSYMBOL:", symbol)
                     print(f"{Fore.LIGHTCYAN_EX}CLOSE {Style.RESET_ALL}BUY POSITION: {result.comment}")
                     pct = np.round(100*(after-before)/before, 6)
                     print(f"your profit:{pct}")
@@ -1362,7 +1756,7 @@ class Meta:
 
                 if result != None:
                     print("-"*75)
-                    print("Date: ", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "\tSYMBOL:", symbol)
+                    print("Date: ", _broker_chart_now_text(), "\tSYMBOL:", symbol)
                     print(f"{Fore.LIGHTCYAN_EX}CLOSE {Style.RESET_ALL}SELL POSITION: {result.comment}")
                     after = mt5.account_info().balance                    
                     pct = np.round(100*(after-before)/before, 6)
@@ -1388,7 +1782,7 @@ class Meta:
                         result, passBecauseStopLossHit, before = Meta.WaitUntilMarketOpen(symbol, lot, True, False, None, pct_tp, pct_sl, magic, result, stopLossWithAtr=stopLossWithAtr, stopLossPure=stopLossPure)                
 
                     print("-"*75)
-                    print("Date: ", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "\tSYMBOL:", symbol)
+                    print("Date: ", _broker_chart_now_text(), "\tSYMBOL:", symbol)
                     print(f"{Fore.GREEN if buy == True else Fore.WHITE}BUY: {buy} \t  {Fore.RED if sell == True else Fore.WHITE}SELL: {sell} {Style.RESET_ALL} \t Magic: {magic}")
                     print(f"OPEN BUY POSITION: {result.comment}")
                     print(f"price: {result.request.price} \t SL: {result.request.sl} \t TP: {result.request.tp}")
@@ -1413,7 +1807,7 @@ class Meta:
                         result, passBecauseStopLossHit, before = Meta.WaitUntilMarketOpen(symbol, lot, False, True, None, pct_tp, pct_sl, magic, result, stopLossWithAtr=stopLossWithAtr, stopLossPure=stopLossPure)                
                         
                     print("-"*75)
-                    print("Date: ", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "\tSYMBOL:", symbol)
+                    print("Date: ", _broker_chart_now_text(), "\tSYMBOL:", symbol)
                     print(f"{Fore.GREEN if buy == True else Fore.WHITE}BUY: {buy} \t  {Fore.RED if sell == True else Fore.WHITE}SELL: {sell} {Style.RESET_ALL} \t Magic: {magic}")
                     print(f"OPEN SELL POSITION: {result.comment}")
                     print(f"price: {result.request.price} \t SL: {result.request.sl} \t TP: {result.request.tp}")
