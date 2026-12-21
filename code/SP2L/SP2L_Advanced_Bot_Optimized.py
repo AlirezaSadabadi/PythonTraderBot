@@ -328,7 +328,7 @@ def check_mt5_health(symbol, force=False):
 # SETTINGS
 # ============================================================
 
-SYMBOL = "XAUUSD"
+SYMBOL = "XAUUSD.ec"
 TIMEFRAME = mt5.TIMEFRAME_M1
 NUMBER_OF_DATA = 2000
 
