@@ -65,7 +65,7 @@ LOCAL_HEARTBEAT_SECONDS = 15
 
 # Network
 REQUEST_TIMEOUT_SECONDS = 7.0
-USER_AGENT = "NewsMonitor/1.7-CLEAN-LOGS"
+USER_AGENT = "NewsMonitor/1.5.7-CLEAN-LOGS"
 
 # Do not hammer a provider after repeated failures.
 PROVIDER_COOLDOWN_SECONDS = 60
