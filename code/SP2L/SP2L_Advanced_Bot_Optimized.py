@@ -3,7 +3,7 @@ __author__ = "Alireza Sadabadi"
 __copyright__ = "Copyright (c) 2026 Alireza Sadabadi. All rights reserved."
 __credits__ = ["Alireza Sadabadi"]
 __license__ = "Apache"
-__version__ = "14.0"
+__version__ = "15.0"
 __maintainer__ = "Alireza Sadabadi"
 __email__ = "alirezasadabady@gmail.com"
 __status__ = "test-Tick-independent setup detection with fresh-quote execution gate and timing diagnostics"
@@ -434,7 +434,7 @@ USE_ADX_RISING_FILTER = False
 # UTC session filter
 # ------------------------------------------------------------
 
-USE_SESSION_FILTER = True
+USE_SESSION_FILTER = False
 
 # Session hours are interpreted directly in UTC.
 # Default below preserves the New York 01:00-05:00 summer session (EDT):
@@ -517,7 +517,7 @@ TRADE_DIRECTION = "BOTH"
 # Thresholds use complete chart-candle intervals from the first confirmed
 # active-position observation. The feature is enabled by default.
 # Based on Aref Sayadi Idea
-USE_TRADE_DURATION_MANAGEMENT = True
+USE_TRADE_DURATION_MANAGEMENT = False
 DURATION_STAGE1_CANDLES = 10
 DURATION_STAGE1_TP_REMAINING_PCT = 50.0
 DURATION_STAGE1_SL_TO_ENTRY_PCT = 25.0
@@ -587,8 +587,8 @@ SR_STATUS_LOG_INTERVAL_SECONDS = 60
 # LOG-ONLY is the safe initial mode: report BUY/SELL permissions but do not
 # change SP2L execution. Set MARKET_STATUS_FILTER_LOG_ONLY=False to block
 # entries whose direction is not allowed by market_status.json.
-USE_MARKET_STATUS_FILTER = False
-MARKET_STATUS_FILTER_LOG_ONLY = True
+USE_MARKET_STATUS_FILTER = True
+MARKET_STATUS_FILTER_LOG_ONLY = False
 MARKET_STATUS_FILE = str(Path(__file__).with_name("market_status.json"))
 MARKET_STATUS_MAX_AGE_SECONDS = 120
 MARKET_STATUS_STATUS_LOG_INTERVAL_SECONDS = 15
@@ -736,7 +736,7 @@ if DURATION_STAGE2_TP_REMAINING_PCT > DURATION_STAGE1_TP_REMAINING_PCT:
 # ============================================================
 
 print("-" * 75)
-print("OPTIMIZED SP2L TRADER VER14.0-MT5-HEALTH-MONITOR-US-Holidays-UTC")
+print("OPTIMIZED SP2L TRADER VER15.0-MarketStatus")
 print("-" * 75)
 print("Symbol              :", SYMBOL)
 print("Point               :", BROKER_POINT)
