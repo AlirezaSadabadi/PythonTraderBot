@@ -586,7 +586,8 @@ SR_STATUS_LOG_INTERVAL_SECONDS = 60
 # Reads the permission decision produced by Market Status v1.6.
 # LOG-ONLY is the safe initial mode: report BUY/SELL permissions but do not
 # change SP2L execution. Set MARKET_STATUS_FILTER_LOG_ONLY=False to block
-# entries whose direction is not allowed by market_status.json.
+# entries whose direction is not allowed by market_status.json, or when
+# that file is missing, stale or invalid.
 USE_MARKET_STATUS_FILTER = True
 MARKET_STATUS_FILTER_LOG_ONLY = False
 MARKET_STATUS_FILE = str(Path(__file__).with_name("market_status.json"))
@@ -4250,7 +4251,7 @@ def _market_status_log_time(chart_time=None):
 
 
 def read_market_status(status_file=None, log_unavailable=True):
-    """Read and validate market_status.json. Missing/stale data fails open."""
+    """Read and validate market_status.json; return None on invalid/unavailable data."""
     global _market_status_last_file_mtime_ns
     global _market_status_cached_payload, _market_status_last_unavailable_signature
 
@@ -4304,7 +4305,7 @@ def read_market_status(status_file=None, log_unavailable=True):
         if log_unavailable and signature != _market_status_last_unavailable_signature:
             print(
                 f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS DATA UNAVAILABLE | {error_text} | "
-                f"fail-open; entries remain eligible.{Style.RESET_ALL}"
+                f"{'log-only; entries remain eligible' if MARKET_STATUS_FILTER_LOG_ONLY else 'fail-closed; entries blocked'}.{Style.RESET_ALL}"
             )
             _market_status_last_unavailable_signature = signature
         return None, error_text
@@ -4338,7 +4339,8 @@ def monitor_market_status(force=False):
         if force or signature != _market_status_last_signature:
             print(
                 f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS | UNAVAILABLE | {error} | "
-                f"file={MARKET_STATUS_FILE} | fail-open; entries remain eligible."
+                f"file={MARKET_STATUS_FILE} | "
+                f"{'log-only; entries remain eligible' if MARKET_STATUS_FILTER_LOG_ONLY else 'fail-closed; entries blocked'}."
                 f"{Style.RESET_ALL}"
             )
         _market_status_last_signature = signature
@@ -6387,6 +6389,8 @@ while True:
             # execution; blocking mode is explicitly opt-in.
             if USE_MARKET_STATUS_FILTER:
                 market_payload, market_error = read_market_status()
+                # Missing/stale/invalid status is not permission in blocking mode.
+                market_allowed = False
                 if market_payload is not None:
                     market_allowed, _market_logged = log_market_status_decision(
                         direction,
@@ -6395,57 +6399,57 @@ while True:
                         setup_time=trade_setup.get("setup_time"),
                         entry_time=trade_setup.get("entry_time")
                     )
-                    if not market_allowed and not MARKET_STATUS_FILTER_LOG_ONLY:
-                        # If a previously placed LIMIT order is being
-                        # repriced, cancel it and verify server state first.
-                        if trade_setup.get("limit_order_update", False) and pending_setup is not None:
-                            ticket = pending_setup.get("limit_order_ticket")
-                            if ticket is not None:
-                                Meta.run(
-                                    symbol, False, False, lot, magic=MAGIC,
-                                    pending_action="cancel", pending_ticket=ticket
-                                )
-                            state = Meta.run(
-                                symbol, False, False, lot,
-                                magic=MAGIC, pending_action="state"
+                if not market_allowed and not MARKET_STATUS_FILTER_LOG_ONLY:
+                    # If a previously placed LIMIT order is being
+                    # repriced, cancel it and verify server state first.
+                    if trade_setup.get("limit_order_update", False) and pending_setup is not None:
+                        ticket = pending_setup.get("limit_order_ticket")
+                        if ticket is not None:
+                            Meta.run(
+                                symbol, False, False, lot, magic=MAGIC,
+                                pending_action="cancel", pending_ticket=ticket
                             )
-                            if (
-                                state is not None
-                                and state.get("query_ok", False)
-                                and state.get("order") is None
-                                and state.get("position") is None
-                            ):
-                                _clear_state_log((
+                        state = Meta.run(
+                            symbol, False, False, lot,
+                            magic=MAGIC, pending_action="state"
+                        )
+                        if (
+                            state is not None
+                            and state.get("query_ok", False)
+                            and state.get("order") is None
+                            and state.get("position") is None
+                        ):
+                            _clear_state_log((
+                                "market_status_cancel_unconfirmed",
+                                str(trade_setup.get("setup_time")), ticket
+                            ))
+                            pending_setup = None
+                            last_setup_time = trade_setup.get("setup_time", last_setup_time)
+                            last_setup_time_ref[0] = last_setup_time
+                            trade_setup = None
+                        else:
+                            _log_state_once(
+                                (
                                     "market_status_cancel_unconfirmed",
                                     str(trade_setup.get("setup_time")), ticket
-                                ))
-                                pending_setup = None
-                                last_setup_time = trade_setup.get("setup_time", last_setup_time)
-                                last_setup_time_ref[0] = last_setup_time
-                                trade_setup = None
-                            else:
-                                _log_state_once(
-                                    (
-                                        "market_status_cancel_unconfirmed",
-                                        str(trade_setup.get("setup_time")), ticket
-                                    ),
-                                    f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
-                                )
-                                trade_setup = None
-                        else:
-                            setup_time_to_consume = trade_setup.get("setup_time")
-                            if setup_time_to_consume is not None:
-                                last_setup_time = setup_time_to_consume
-                                last_setup_time_ref[0] = setup_time_to_consume
-                            pending_setup = None
+                                ),
+                                f"{Fore.YELLOW}[{_market_status_log_time()}] MARKET STATUS FILTER: pending order cancellation not confirmed; retaining setup for reconciliation. ticket={ticket}{Style.RESET_ALL}"
+                            )
                             trade_setup = None
+                    else:
+                        setup_time_to_consume = trade_setup.get("setup_time")
+                        if setup_time_to_consume is not None:
+                            last_setup_time = setup_time_to_consume
+                            last_setup_time_ref[0] = setup_time_to_consume
+                        pending_setup = None
+                        trade_setup = None
 
-                        if trade_setup is None:
-                            elapsed = time_module.perf_counter() - loop_start_time
-                            remaining = LOOP_SECONDS - elapsed
-                            if remaining > 0:
-                                time_module.sleep(remaining)
-                            continue
+                    if trade_setup is None:
+                        elapsed = time_module.perf_counter() - loop_start_time
+                        remaining = LOOP_SECONDS - elapsed
+                        if remaining > 0:
+                            time_module.sleep(remaining)
+                        continue
 
             # Check SR on every proposed entry and every LIMIT repricing.
             # Log-only is the safe initial rollout; live blocking is opt-in.
